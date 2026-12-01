@@ -142,7 +142,7 @@ static uint32_t poom_pcap_dlt_for_type_(poom_pcap_capture_type_t type)
 }
 
 /**
- * @brief Writes raw bytes to UART using only `printf`.
+ * @brief Writes raw bytes to UART through stdout (single fwrite).
  *
  * @note This emits binary bytes and is not line-safe. Host tooling must capture
  *       raw UART bytes.
@@ -152,11 +152,11 @@ static uint32_t poom_pcap_dlt_for_type_(poom_pcap_capture_type_t type)
  */
 static void poom_pcap_uart_write_bytes_(const void *data, size_t len)
 {
-    const unsigned char *bytes = (const unsigned char *)data;
-    for (size_t i = 0; i < len; i++)
+    if ((data == NULL) || (len == 0U))
     {
-        printf("%c", (char)bytes[i]);
+        return;
     }
+    (void)fwrite(data, 1U, len, stdout);
 }
 
 /**

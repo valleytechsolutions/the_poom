@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "Arduboy2.h"
 #include "poom_sd_browser_storage.h"
@@ -69,7 +70,7 @@
 #define POOM_SD_BROWSER_MAX_ROWS (4U)
 #define POOM_SD_BROWSER_ITEM_LINE_MAX_LEN (21U)
 #define POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS (19U)
-#define POOM_SD_BROWSER_FILE_NAME_MAX_LEN (40U)
+#define POOM_SD_BROWSER_FILE_NAME_MAX_LEN (POOM_SD_BROWSER_STORAGE_MAX_NAME_LEN)
 #define POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS (12U)
 #define POOM_SD_BROWSER_HEADER_H (11)
 #define POOM_SD_BROWSER_LIST_Y0 (14)
@@ -527,9 +528,21 @@ static esp_err_t poom_sd_browser_open_selected_(void)
             return ESP_ERR_NOT_FOUND;
         }
 
-        strncpy(s_selected_file_name, item->name, sizeof(s_selected_file_name) - 1U);
-        s_selected_file_name[sizeof(s_selected_file_name) - 1U] = '\0';
+        if(strlcpy(s_selected_file_name, item->name, sizeof(s_selected_file_name)) >= sizeof(s_selected_file_name))
+        {
+            s_selected_file_name[0] = '\0';
+            return ESP_ERR_INVALID_SIZE;
+        }
         s_selected_file_size = item->file_size_bytes;
+
+        /* The list does not stat every file; read the size for this one. */
+        char abs_path[POOM_SD_BROWSER_STORAGE_MAX_PATH_LEN];
+        struct stat st;
+        int written = snprintf(abs_path, sizeof(abs_path), "%s/%s", s_storage.current_path, s_selected_file_name);
+        if((written > 0) && ((size_t)written < sizeof(abs_path)) && (stat(abs_path, &st) == 0))
+        {
+            s_selected_file_size = (size_t)st.st_size;
+        }
         s_file_details_mode = true;
         return poom_sd_browser_draw_file_details_();
     }

@@ -11,6 +11,7 @@
 #include "sys/param.h"
 
 #include "http_server.h"
+#include "poom_boot_policy.h"
 
 #include "dfu.h"
 #include "poom_dfu_log.h"
@@ -20,6 +21,7 @@
 #define HTTP_SERVER_RECEIVE_WAIT_TIMEOUT (10u)  // in seconds
 #define HTTP_SERVER_SEND_WAIT_TIMEOUT    (10u)  // in seconds
 #define HTTP_SERVER_MONITOR_QUEUE_LEN    (3u)
+#define HTTP_SERVER_OTA_MAX_TIMEOUTS     (5)    // consecutive recv timeouts
 
 // Private Variables
 #if CONFIG_POOM_DFU_ENABLE_LOG
@@ -43,10 +45,6 @@ static const esp_timer_create_args_t fw_update_reset_args = {
 esp_timer_handle_t fw_update_reset = NULL;
 
 // Embedded Files: JQuery, index.html, app.css, app.js, and favicon.ico files
-extern const uint8_t jquery_3_3_1_min_js_start[] asm(
-    "_binary_jquery_3_3_1_min_js_start");
-extern const uint8_t jquery_3_3_1_min_js_end[] asm(
-    "_binary_jquery_3_3_1_min_js_end");
 extern const uint8_t index_html_start[] asm("_binary_index_html_start");
 extern const uint8_t index_html_end[] asm("_binary_index_html_end");
 extern const uint8_t app_css_start[] asm("_binary_app_css_start");
@@ -59,7 +57,6 @@ extern const uint8_t favicon_ico_end[] asm("_binary_favicon_ico_end");
 // Private Function Prototypes
 static void http_server_monitor(void* pvParameter);
 static httpd_handle_t http_server_configure(void);
-static esp_err_t http_server_j_query_handler(httpd_req_t* req);
 static esp_err_t http_server_index_html_handler(httpd_req_t* req);
 static esp_err_t http_server_app_css_handler(httpd_req_t* req);
 static esp_err_t http_server_app_js_handler(httpd_req_t* req);
@@ -225,10 +222,6 @@ static httpd_handle_t http_server_configure(void) {
 
   if (httpd_start(&http_server_handle, &config) == ESP_OK) {
     POOM_DFU_PRINTF_I(TAG, "http_server_configure: Registering URI Handlers");
-    httpd_uri_t jquery_js = {.uri = "/jquery-3.3.1.min.js",
-                             .method = HTTP_GET,
-                             .handler = http_server_j_query_handler,
-                             .user_ctx = NULL};
     httpd_uri_t index_html = {.uri = "/",
                               .method = HTTP_GET,
                               .handler = http_server_index_html_handler,
@@ -255,7 +248,6 @@ static httpd_handle_t http_server_configure(void) {
                               .handler = http_server_ota_status_handler,
                               .user_ctx = NULL};
 
-    httpd_register_uri_handler(http_server_handle, &jquery_js);
     httpd_register_uri_handler(http_server_handle, &index_html);
     httpd_register_uri_handler(http_server_handle, &app_css);
     httpd_register_uri_handler(http_server_handle, &app_js);
@@ -275,33 +267,6 @@ static httpd_handle_t http_server_configure(void) {
     http_server_monitor_q_handle = NULL;
   }
   return NULL;
-}
-
-/*
- * jQuery get handler requested when accessing the web page.
- * @param req HTTP request for which the uri needs to be handled
- * @return ESP_OK
- */
-
-/**
- * @brief Internal helper for `http_server_j_query_handler`.
- *
- * @param[in] req Parameter passed to the function.
- * @return esp_err_t
- */
-static esp_err_t http_server_j_query_handler(httpd_req_t* req) {
-  esp_err_t error;
-  POOM_DFU_PRINTF_I(TAG, "JQuery Requested");
-  httpd_resp_set_type(req, "application/javascript");
-  error = httpd_resp_send(req, (const char*) jquery_3_3_1_min_js_start,
-                          jquery_3_3_1_min_js_end - jquery_3_3_1_min_js_start);
-  if (error != ESP_OK) {
-    POOM_DFU_PRINTF_I(TAG, "http_server_j_query_handler: Error %d while sending Response",
-             error);
-  } else {
-    POOM_DFU_PRINTF_I(TAG, "http_server_j_query_handler: Response Sent Successfully");
-  }
-  return error;
 }
 
 /*
@@ -420,12 +385,15 @@ static esp_err_t http_server_favicon_handler(httpd_req_t* req) {
  * started
  */
 static esp_err_t http_server_ota_update_handler(httpd_req_t* req) {
-  esp_err_t error;
-  esp_ota_handle_t ota_handle;
-  char ota_buffer[1024];
-  int content_len = req->content_len;  // total content length
-  int content_received = 0;
+  esp_err_t error = ESP_OK;
+  esp_ota_handle_t ota_handle = 0;
+  bool ota_started = false;
+  /* +1 keeps the first chunk NUL-terminated for the header search. */
+  char ota_buffer[1024 + 1];
+  const size_t content_len = req->content_len;
+  size_t content_received = 0;
   int recv_len = 0;
+  int timeouts = 0;
   bool is_req_body_started = false;
   bool flash_successful = false;
 
@@ -434,63 +402,90 @@ static esp_err_t http_server_ota_update_handler(httpd_req_t* req) {
   const esp_partition_t* update_partition =
       esp_ota_get_next_update_partition(NULL);
 
-  do {
-    recv_len =
-        httpd_req_recv(req, ota_buffer, MIN(content_len, sizeof(ota_buffer)));
-    if (recv_len < 0) {
-      if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) {
-        POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Socket Timeout");
-        continue;  // Retry Receiving if Timeout Occurred
-      }
-      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: OTA Other Error, %d",
-               recv_len);
-      poom_fw_update_emit_event(POOM_FW_UPDATE_SHOW_RESULT_EVENT, &flash_successful);
-      return ESP_FAIL;
-    }
-    POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: OTA RX: %d of %d",
-             content_received, content_len);
-    uint8_t ota_progress = (content_received * 100) / content_len;
+  if ((content_len == 0U) || (update_partition == NULL)) {
+    POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: empty upload");
+    poom_fw_update_emit_event(POOM_FW_UPDATE_SHOW_RESULT_EVENT, &flash_successful);
+    (void)httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty upload");
+    return ESP_FAIL;
+  }
 
-    poom_fw_update_emit_event(POOM_FW_UPDATE_SHOW_PROGRESS_EVENT, &ota_progress);
+  while (content_received < content_len) {
+    const size_t want = MIN(content_len - content_received, sizeof(ota_buffer) - 1U);
+    recv_len = httpd_req_recv(req, ota_buffer, want);
+    if (recv_len == HTTPD_SOCK_ERR_TIMEOUT) {
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Socket Timeout");
+      if (++timeouts <= HTTP_SERVER_OTA_MAX_TIMEOUTS) {
+        continue;  // Retry receiving (bounded)
+      }
+    }
+    if (recv_len <= 0) {
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: OTA receive error, %d",
+               recv_len);
+      error = ESP_FAIL;
+      break;
+    }
+    timeouts = 0;
 
     if (!is_req_body_started) {
+      /* The first chunk carries the multipart part headers; the image
+       * starts after the blank line. */
+      ota_buffer[recv_len] = '\0';
+      const char* body_start_p = strstr(ota_buffer, "\r\n\r\n");
+      if (body_start_p == NULL) {
+        POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: multipart header not found");
+        error = ESP_FAIL;
+        break;
+      }
+      body_start_p += 4;
+      const int body_part_len = recv_len - (int)(body_start_p - ota_buffer);
       is_req_body_started = true;
-      char* body_start_p = strstr(ota_buffer, "\r\n\r\n") + 4u;
-      int body_part_len = recv_len - (body_start_p - ota_buffer);
-      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: OTA File Size: %d",
-               content_len);
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: OTA File Size: %u",
+               (unsigned)content_len);
       error = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &ota_handle);
       if (error != ESP_OK) {
         POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Error with OTA Begin, "
                  "Canceling OTA");
-        poom_fw_update_emit_event(POOM_FW_UPDATE_SHOW_RESULT_EVENT, &flash_successful);
-        return ESP_FAIL;
-      } else {
-        POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Writing to partition subtype "
-                 "%d at offset 0x%lx",
-                 update_partition->subtype, update_partition->address);
+        break;
       }
-      esp_ota_write(ota_handle, body_start_p, body_part_len);
-      content_received += body_part_len;
+      ota_started = true;
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Writing to partition subtype "
+               "%d at offset 0x%lx",
+               update_partition->subtype, update_partition->address);
+      if (body_part_len > 0) {
+        error = esp_ota_write(ota_handle, body_start_p, (size_t)body_part_len);
+      }
     } else {
-      esp_ota_write(ota_handle, ota_buffer, recv_len);
-      content_received += recv_len;
+      error = esp_ota_write(ota_handle, ota_buffer, (size_t)recv_len);
     }
+    if (error != ESP_OK) {
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: esp_ota_write failed");
+      break;
+    }
+    content_received += (size_t)recv_len;
 
-  } while ((recv_len > 0) && (content_received < content_len));
+    uint8_t ota_progress = (uint8_t)((content_received * 100U) / content_len);
+    poom_fw_update_emit_event(POOM_FW_UPDATE_SHOW_PROGRESS_EVENT, &ota_progress);
+  }
 
-  if (esp_ota_end(ota_handle) == ESP_OK) {
-    if (esp_ota_set_boot_partition(update_partition) == ESP_OK) {
-      const esp_partition_t* boot_partition = esp_ota_get_boot_partition();
-      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Next boot partition subtype %d "
-               "at offset 0x%lx",
-               boot_partition->subtype, boot_partition->address);
+  if ((error == ESP_OK) && ota_started) {
+    /* esp_ota_end() validates the image (the multipart trailer after it is
+     * ignored by the image length). */
+    error = esp_ota_end(ota_handle);
+    ota_started = false;
+    if (error == ESP_OK) {
+      error = esp_ota_set_boot_partition(update_partition);
+    }
+    if (error == ESP_OK) {
+      /* The image lands in ota_1 (the game slot); it promotes itself into
+       * ota_0 on first boot, otherwise the boot policy reverts to the old
+       * firmware on the next reboot. */
+      (void)poom_boot_policy_mark_fw_update_pending();
       flash_successful = true;
     } else {
-      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: Flash Error");
+      POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: esp_ota_end/set_boot Error");
     }
-  } else {
-    POOM_DFU_PRINTF_I(TAG, "http_server_ota_update_handler: esp_ota_end Error");
+  } else if (ota_started) {
+    (void)esp_ota_abort(ota_handle);
   }
 
   if (flash_successful) {

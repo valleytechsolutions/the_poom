@@ -63,6 +63,9 @@ static bool s_menu_http_load_active = false;
 static bool s_menu_http_load_running = false;
 static bool s_menu_http_load_buttons_subscribed = false;
 static bool s_menu_http_load_exit_requested = false;
+/* Start/stop does NVS reads + STA connect: too slow for the sbus callback, so
+ * the callback only requests and the status task performs the toggle. */
+static volatile bool s_menu_http_load_toggle_requested = false;
 static TaskHandle_t s_menu_http_load_status_task = NULL;
 static char s_menu_http_load_sbus_user[] = "menu_http_load_test";
 static char s_menu_http_load_status[22] = "Press A to run";
@@ -274,6 +277,12 @@ static void menu_http_load_test_status_task_(void* task_arg)
             break;
         }
 
+        if(s_menu_http_load_toggle_requested)
+        {
+            s_menu_http_load_toggle_requested = false;
+            menu_http_load_test_toggle_();
+        }
+
         wifi_ready = poom_wifi_ctrl_sta_has_ip();
         (void)menu_http_load_test_draw_(wifi_ready, s_menu_http_load_running, s_menu_http_load_status);
         vTaskDelay(pdMS_TO_TICKS(MENU_HTTP_LOAD_REFRESH_MS));
@@ -363,7 +372,8 @@ static void menu_http_load_test_button_cb_(const poom_sbus_msg_t* msg, void* use
 
     if(button_msg.button == BTN_A)
     {
-        menu_http_load_test_toggle_();
+        /* The toggle (NVS + STA connect) runs in the status task. */
+        s_menu_http_load_toggle_requested = true;
     }
 }
 
@@ -372,6 +382,7 @@ void menu_http_load_test_show(void)
     s_menu_http_load_active = true;
     s_menu_http_load_running = false;
     s_menu_http_load_exit_requested = false;
+    s_menu_http_load_toggle_requested = false;
     (void)snprintf(s_menu_http_load_status, sizeof(s_menu_http_load_status), "Press A to run");
 
     if(!s_menu_http_load_buttons_subscribed)
@@ -393,11 +404,21 @@ void menu_http_load_test_show(void)
 
     if(s_menu_http_load_status_task == NULL)
     {
-        (void)xTaskCreate(menu_http_load_test_status_task_,
-                          "menu_http_load",
-                          MENU_HTTP_LOAD_STATUS_STACK,
-                          NULL,
-                          MENU_HTTP_LOAD_STATUS_PRIO,
-                          &s_menu_http_load_status_task);
+        if(xTaskCreate(menu_http_load_test_status_task_,
+                       "menu_http_load",
+                       MENU_HTTP_LOAD_STATUS_STACK,
+                       NULL,
+                       MENU_HTTP_LOAD_STATUS_PRIO,
+                       &s_menu_http_load_status_task) != pdPASS)
+        {
+            s_menu_http_load_status_task = NULL;
+            s_menu_http_load_active = false;
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_http_load_test_button_cb_, s_menu_http_load_sbus_user);
+            s_menu_http_load_buttons_subscribed = false;
+            (void)menu_http_load_test_draw_(false, false, "Task create fail");
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+            return;
+        }
     }
 }

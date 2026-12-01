@@ -39,6 +39,7 @@
 static bool s_plot_active = false;
 static bool s_plot_buttons_subscribed = false;
 static volatile bool s_plot_exit_requested = false;
+static bool s_plot_ble_ok = false;
 static TaskHandle_t s_plot_task = NULL;
 static imuplot_mode_t s_plot_mode = IMUPLOT_ACCEL_ONLY;
 
@@ -214,7 +215,8 @@ static void menu_plot_render_(const poom_imu_data_t *data, bool ble_connected)
         gz = menu_plot_round_i32_(data->angular_rate_mdps[2] / 1000.0f);
     }
 
-    (void)snprintf(line_ble, sizeof(line_ble), "BLE: %s", ble_connected ? "LINK" : "WAIT");
+    (void)snprintf(line_ble, sizeof(line_ble), "BLE: %s",
+                   !s_plot_ble_ok ? "ERR" : (ble_connected ? "LINK" : "WAIT"));
     (void)snprintf(line_mode, sizeof(line_mode), "MODE:%s", menu_plot_mode_label_(s_plot_mode));
 
     if (s_plot_mode == IMUPLOT_GYRO_ONLY)
@@ -426,7 +428,8 @@ void menu_plot_init(void)
     }
 
     poom_imu_stream_init();
-    if (poom_ble_plot_init(MENU_PLOT_DEVICE_NAME) == 0)
+    s_plot_ble_ok = (poom_ble_plot_init(MENU_PLOT_DEVICE_NAME) == 0);
+    if (s_plot_ble_ok)
     {
         poom_ble_plot_set_format(',', 2);
     }

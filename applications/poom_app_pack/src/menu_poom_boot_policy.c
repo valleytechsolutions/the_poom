@@ -727,10 +727,17 @@ void menu_poom_boot_policy_show(void)
         }
     }
 
-    (void)xTaskCreate(menu_poom_boot_policy_task_,
-                      "menu_boot_policy",
-                      MENU_POOM_BOOT_POLICY_STACK,
-                      NULL,
-                      MENU_POOM_BOOT_POLICY_PRIO,
-                      &s_task);
+    if(xTaskCreate(menu_poom_boot_policy_task_,
+                   "menu_boot_policy",
+                   MENU_POOM_BOOT_POLICY_STACK,
+                   NULL,
+                   MENU_POOM_BOOT_POLICY_PRIO,
+                   &s_task) != pdPASS)
+    {
+        s_task = NULL;
+        s_active = false;
+        (void)poom_sbus_unsubscribe_cb("input/button", menu_poom_boot_policy_button_cb_, s_sbus_user);
+        s_buttons_subscribed = false;
+        menu_poom_boot_policy_publish_resume_();
+    }
 }

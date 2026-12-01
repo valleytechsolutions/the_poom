@@ -88,6 +88,10 @@ static char s_menu_poom_pcap_sbus_user[] = "menu_poom_pcap";
 /* Post-capture handoff to the handshake cracker: set from the RUNNING screen's
  * A button, consumed by the task loop once the .22000 has been finalized. */
 static volatile bool s_menu_poom_pcap_crack_requested = false;
+/* Start/stop requests from the button callback; the UI task performs them
+ * (Wi-Fi/802.15.4 bring-up and teardown must not run in the sbus callback). */
+static volatile bool s_menu_poom_pcap_start_requested = false;
+static volatile bool s_menu_poom_pcap_stop_requested = false;
 static char s_menu_poom_pcap_crack_path[160] = {0};
 
 static menu_poom_pcap_screen_t s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
@@ -545,9 +549,10 @@ static void menu_poom_pcap_stop_capture_(void)
         return;
     }
 
+    /* Clear first so a concurrent/second caller never finalizes twice. */
+    s_menu_poom_pcap_running = false;
     (void)poom_pcap_manager_sniffer_stop();
 
-    s_menu_poom_pcap_running = false;
     menu_poom_pcap_request_render_from_input_();
 }
 
@@ -633,22 +638,44 @@ static void menu_poom_pcap_task_(void *task_arg)
             break;
         }
 
+        if (s_menu_poom_pcap_stop_requested)
+        {
+            s_menu_poom_pcap_stop_requested = false;
+            s_menu_poom_pcap_crack_requested = false;
+            menu_poom_pcap_stop_capture_();
+            s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
+            s_menu_poom_pcap_input_dirty = true;
+        }
+
+        if (s_menu_poom_pcap_start_requested)
+        {
+            s_menu_poom_pcap_start_requested = false;
+            (void)menu_poom_pcap_start_capture_();
+        }
+
         if (s_menu_poom_pcap_crack_requested)
         {
             s_menu_poom_pcap_crack_requested = false;
-            menu_poom_pcap_stop_capture_(); /* finalizes the .22000 on disk */
-
-            struct stat st;
-            if ((s_menu_poom_pcap_crack_path[0] != '\0') &&
-                (stat(s_menu_poom_pcap_crack_path, &st) == 0) && (st.st_size > 0))
+            /* Manual post-capture crack: only when a handshake/PMKID is in
+             * hand. Stop first so the .22000 is finalized on disk. */
+            if (s_menu_poom_pcap_running && menu_poom_pcap_handshake_crackable_() &&
+                menu_poom_pcap_build_22000_path_(s_menu_poom_pcap_crack_path,
+                                                 sizeof(s_menu_poom_pcap_crack_path)))
             {
-                menu_poom_pcap_handoff_crack_(s_menu_poom_pcap_crack_path);
-                break; /* cracker owns the screen now; this task self-deletes */
-            }
+                menu_poom_pcap_stop_capture_(); /* finalizes the .22000 on disk */
 
-            /* Nothing usable was written -- drop back to the capture menu. */
-            s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
-            menu_poom_pcap_render_();
+                struct stat st;
+                if ((s_menu_poom_pcap_crack_path[0] != '\0') &&
+                    (stat(s_menu_poom_pcap_crack_path, &st) == 0) && (st.st_size > 0))
+                {
+                    menu_poom_pcap_handoff_crack_(s_menu_poom_pcap_crack_path);
+                    break; /* cracker owns the screen now; this task self-deletes */
+                }
+
+                /* Nothing usable was written -- drop back to the capture menu. */
+                s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
+                menu_poom_pcap_render_();
+            }
         }
 
         /* The RUNNING screen refreshes every tick so the live HS/PMK counts --
@@ -811,22 +838,15 @@ static void menu_poom_pcap_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx
     {
         if (button_msg.button == BUTTON_B)
         {
-            menu_poom_pcap_stop_capture_();
-            s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
+            /* Only request: the UI task stops (it may be in the crack hand-off). */
+            s_menu_poom_pcap_stop_requested = true;
             menu_poom_pcap_request_render_from_input_();
         }
         else if (button_msg.button == BUTTON_A)
         {
-            /* Manual post-capture crack: only when a handshake/PMKID is in
-             * hand. The task loop does the stop + handoff so the .22000 is
-             * finalized first. */
-            if (menu_poom_pcap_handshake_crackable_() &&
-                menu_poom_pcap_build_22000_path_(s_menu_poom_pcap_crack_path,
-                                                 sizeof(s_menu_poom_pcap_crack_path)))
-            {
-                s_menu_poom_pcap_crack_requested = true;
-                menu_poom_pcap_request_render_from_input_();
-            }
+            /* The task loop checks crackability, stops and hands off. */
+            s_menu_poom_pcap_crack_requested = true;
+            menu_poom_pcap_request_render_from_input_();
         }
         return;
     }
@@ -876,7 +896,8 @@ static void menu_poom_pcap_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx
         }
         if (button_msg.button == BUTTON_A)
         {
-            (void)menu_poom_pcap_start_capture_();
+            s_menu_poom_pcap_start_requested = true;
+            menu_poom_pcap_request_render_from_input_();
             return;
         }
         return;
@@ -904,7 +925,8 @@ static void menu_poom_pcap_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx
         }
         if (button_msg.button == BUTTON_A)
         {
-            (void)menu_poom_pcap_start_capture_();
+            s_menu_poom_pcap_start_requested = true;
+            menu_poom_pcap_request_render_from_input_();
             return;
         }
         return;
@@ -1008,7 +1030,8 @@ static void menu_poom_pcap_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx
             menu_poom_pcap_request_render_from_input_();
             return;
         }
-        (void)menu_poom_pcap_start_capture_();
+        s_menu_poom_pcap_start_requested = true;
+        menu_poom_pcap_request_render_from_input_();
         return;
     }
 }
@@ -1020,6 +1043,9 @@ void menu_poom_pcap_show(void)
     s_menu_poom_pcap_running = false;
     s_menu_poom_pcap_screen = MENU_POOM_PCAP_SCREEN_SELECT;
     s_menu_poom_pcap_input_dirty = false;
+    s_menu_poom_pcap_start_requested = false;
+    s_menu_poom_pcap_stop_requested = false;
+    s_menu_poom_pcap_crack_requested = false;
 
     s_menu_poom_pcap_mode = MENU_POOM_PCAP_MODE_ZIGBEE;
     s_menu_poom_pcap_zigbee_channel = MENU_POOM_PCAP_ZB_CH_DEFAULT;
@@ -1043,12 +1069,21 @@ void menu_poom_pcap_show(void)
 
     if (s_menu_poom_pcap_task == NULL)
     {
-        (void)xTaskCreate(menu_poom_pcap_task_,
-                          "menu_pcap",
-                          MENU_POOM_PCAP_STACK,
-                          NULL,
-                          MENU_POOM_PCAP_PRIO,
-                          &s_menu_poom_pcap_task);
+        if (xTaskCreate(menu_poom_pcap_task_,
+                        "menu_pcap",
+                        MENU_POOM_PCAP_STACK,
+                        NULL,
+                        MENU_POOM_PCAP_PRIO,
+                        &s_menu_poom_pcap_task) != pdPASS)
+        {
+            s_menu_poom_pcap_task = NULL;
+            s_menu_poom_pcap_active = false;
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_poom_pcap_button_cb_, s_menu_poom_pcap_sbus_user);
+            s_menu_poom_pcap_buttons_subscribed = false;
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+            return;
+        }
     }
 
     menu_poom_pcap_request_render_from_input_();

@@ -101,6 +101,10 @@ static poom_ui_keyboard_t s_kb;
 static char s_name[POOM_PICOPASS_NAME_MAX + 1];  // save file name being edited
 static PoomPicopassStatus s_status = PoomPicopassOk;
 static PoomPicopassDump s_dump;
+// Redraw only when something changed: set by the button callback, and the
+// task also redraws whenever s_state differs from the last drawn state.
+static volatile bool s_dirty       = true;
+static int s_drawn_state           = -1;
 
 static void menu_picopass_button_cb_(const poom_sbus_msg_t* msg,
                                      void* user_ctx);
@@ -595,6 +599,25 @@ static void menu_picopass_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
                 s_raw_page++;
         }
     }
+    s_dirty = true;
+}
+
+static void pp_draw_if_needed_(void)
+{
+    const pp_state_t state = s_state;
+    if(s_dirty || ((int)state != s_drawn_state))
+    {
+        s_dirty       = false;
+        s_drawn_state = (int)state;
+        pp_draw_();
+    }
+}
+
+// Lets a long key sweep stop as soon as B (cancel) or exit is pressed.
+static bool pp_read_cancel_(void* ctx)
+{
+    (void)ctx;
+    return s_cancel_read || s_exit_requested;
 }
 
 static void menu_picopass_task_(void* arg)
@@ -612,9 +635,10 @@ static void menu_picopass_task_(void* arg)
         {
             // Retry until a card is found or the user cancels, so the card can
             // be moved into the field.
-            pp_draw_();  // show "Reading..." before the (brief) blocking
-                         // attempt
-            s_status = poom_picopass_read(&s_dump);
+            pp_draw_if_needed_();  // show "Reading..." before the blocking
+                                   // attempt
+            s_status = poom_picopass_read_cancellable(&s_dump, pp_read_cancel_,
+                                                      NULL);
             if(s_cancel_read)
             {
                 s_cancel_read = false;
@@ -654,7 +678,7 @@ static void menu_picopass_task_(void* arg)
             s_sd_probe_pending = false;
         }
 
-        pp_draw_();
+        pp_draw_if_needed_();
         // Redraw faster while typing so the keyboard feels responsive.
         vTaskDelay(pdMS_TO_TICKS(s_state == PP_KEYBOARD
                                      ? MENU_PICOPASS_KB_REFRESH_MS
@@ -674,6 +698,8 @@ void menu_picopass_show(void)
     s_cancel_read    = false;
     s_state          = PP_MENU;
     s_opt            = PP_OPT_READ;
+    s_dirty          = true;
+    s_drawn_state    = -1;
 
     if(!s_buttons_subscribed)
     {
@@ -692,6 +718,10 @@ void menu_picopass_show(void)
         }
     }
 
-    (void)xTaskCreate(menu_picopass_task_, "menu_picopass", MENU_PICOPASS_STACK,
-                      NULL, MENU_PICOPASS_PRIO, &s_task);
+    if(xTaskCreate(menu_picopass_task_, "menu_picopass", MENU_PICOPASS_STACK,
+                   NULL, MENU_PICOPASS_PRIO, &s_task) != pdPASS)
+    {
+        s_task = NULL;
+        menu_picopass_exit_();
+    }
 }

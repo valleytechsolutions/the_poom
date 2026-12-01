@@ -52,7 +52,11 @@ static inline uint8_t status_(uint8_t base, uint8_t channel)
 
 void poom_midi_ble_out_program_change(uint8_t channel, uint8_t program)
 {
-    poom_midi_ble_out_init();
+    /* Never lazily bring BLE up from a send (e.g. a note-off at stop). */
+    if (!s_started)
+    {
+        return;
+    }
 
     uint8_t msg[2] = {status_(0xC0U, channel), (uint8_t)(program & 0x7FU)};
     (void)blemidi_send_message(MIDI_PORT_INDEX, msg, sizeof(msg));
@@ -60,7 +64,11 @@ void poom_midi_ble_out_program_change(uint8_t channel, uint8_t program)
 
 void poom_midi_ble_out_note_on(uint8_t channel, uint8_t note, uint8_t velocity)
 {
-    poom_midi_ble_out_init();
+    /* Never lazily bring BLE up from a send (e.g. a note-off at stop). */
+    if (!s_started)
+    {
+        return;
+    }
 
     uint8_t msg[3] = {status_(0x90U, channel), (uint8_t)(note & 0x7FU), (uint8_t)(velocity & 0x7FU)};
     (void)blemidi_send_message(MIDI_PORT_INDEX, msg, sizeof(msg));
@@ -68,7 +76,11 @@ void poom_midi_ble_out_note_on(uint8_t channel, uint8_t note, uint8_t velocity)
 
 void poom_midi_ble_out_note_off(uint8_t channel, uint8_t note)
 {
-    poom_midi_ble_out_init();
+    /* Never lazily bring BLE up from a send (e.g. a note-off at stop). */
+    if (!s_started)
+    {
+        return;
+    }
 
     uint8_t msg[3] = {status_(0x80U, channel), (uint8_t)(note & 0x7FU), 0x00U};
     (void)blemidi_send_message(MIDI_PORT_INDEX, msg, sizeof(msg));
@@ -76,7 +88,11 @@ void poom_midi_ble_out_note_off(uint8_t channel, uint8_t note)
 
 void poom_midi_ble_out_all_notes_off(uint8_t channel)
 {
-    poom_midi_ble_out_init();
+    /* Never lazily bring BLE up from a send (e.g. a note-off at stop). */
+    if (!s_started)
+    {
+        return;
+    }
 
     uint8_t msg[3] = {status_(0xB0U, channel), 123U, 0U};
     (void)blemidi_send_message(MIDI_PORT_INDEX, msg, sizeof(msg));

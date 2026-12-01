@@ -14,12 +14,16 @@
 #include <sys/stat.h>
 
 #include "Arduboy2.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 #include "button_driver.h"
 #include "cJSON.h"
 #include "input_events.h"
 #include "poom_buz_theme.h"
 #include "poom_sbus.h"
 #include "sd_card.h"
+#include "sdkconfig.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -36,7 +40,18 @@
 
 #define MAX_PRESETS (7)
 #define MAX_SD_TONES (24)
-#define SD_TONE_NAME_MAX (28)
+/* Full file name (never truncated: it is opened later); display truncates. */
+#ifdef CONFIG_FATFS_MAX_LFN
+#define SD_TONE_NAME_MAX (CONFIG_FATFS_MAX_LFN + 1)
+#else
+#define SD_TONE_NAME_MAX (129)
+#endif
+#define LIST_TEXT_MAX_CHARS (20)
+
+/* SD scan, file parse and drawing run here, not in the sbus callback. */
+#define MENU_TONE_TASK_STACK (4096U)
+#define MENU_TONE_TASK_PRIO (4U)
+#define MENU_TONE_QUEUE_LEN (8U)
 
 typedef enum
 {
@@ -76,6 +91,9 @@ static int s_list_scroll = 0;
 
 static char s_sd_tones[MAX_SD_TONES][SD_TONE_NAME_MAX];
 static int s_sd_tone_count = 0;
+
+static TaskHandle_t s_task = NULL;
+static QueueHandle_t s_btn_q = NULL;
 
 static char s_info_line0[22] = "";
 static char s_info_line1[22] = "";
@@ -219,9 +237,7 @@ static bool ends_with_(const char *s, const char *suffix)
  */
 static int cmp_str_(const void *a, const void *b)
 {
-    const char *const *sa = (const char *const *)a;
-    const char *const *sb = (const char *const *)b;
-    return strcmp(*sa, *sb);
+    return strcmp((const char *)a, (const char *)b);
 }
 
 /**
@@ -447,26 +463,19 @@ static void load_sd_tone_list_(void)
             continue;
         }
 
-        (void)snprintf(s_sd_tones[s_sd_tone_count], SD_TONE_NAME_MAX, "%.27s", name);
+        const size_t name_len = strlen(name);
+        if (name_len >= SD_TONE_NAME_MAX)
+        {
+            continue; /* cannot be stored whole, so it could not be opened */
+        }
+        (void)memcpy(s_sd_tones[s_sd_tone_count], name, name_len + 1U);
         s_sd_tone_count++;
     }
 
     (void)closedir(dir);
 
-    const char *ptrs[MAX_SD_TONES];
-    for (int i = 0; i < s_sd_tone_count; i++)
-    {
-        ptrs[i] = s_sd_tones[i];
-    }
-    qsort(ptrs, (size_t)s_sd_tone_count, sizeof(ptrs[0]), cmp_str_);
-
-    char sorted[MAX_SD_TONES][SD_TONE_NAME_MAX];
-    (void)memset(sorted, 0, sizeof(sorted));
-    for (int i = 0; i < s_sd_tone_count; i++)
-    {
-        (void)snprintf(sorted[i], SD_TONE_NAME_MAX, "%s", ptrs[i]);
-    }
-    (void)memcpy(s_sd_tones, sorted, sizeof(s_sd_tones));
+    /* Sort the rows in place (no large temporary copy on the stack). */
+    qsort(s_sd_tones, (size_t)s_sd_tone_count, sizeof(s_sd_tones[0]), cmp_str_);
 
     s_list_selected = 0;
     s_list_scroll = 0;
@@ -485,8 +494,12 @@ static bool play_tone_file_(const char *file_name)
         return false;
     }
 
-    char rel_path[128];
-    (void)snprintf(rel_path, sizeof(rel_path), "tones/%s", file_name);
+    char rel_path[SD_TONE_NAME_MAX + 8];
+    const int n = snprintf(rel_path, sizeof(rel_path), "tones/%s", file_name);
+    if ((n < 0) || ((size_t)n >= sizeof(rel_path)))
+    {
+        return false;
+    }
 
     uint8_t *buf = NULL;
     size_t len = 0U;
@@ -687,8 +700,10 @@ static void render_list_(const char *title, const char *const *items, int count,
         }
 
         const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
+        char text[LIST_TEXT_MAX_CHARS + 1];
+        (void)snprintf(text, sizeof(text), "%.*s", LIST_TEXT_MAX_CHARS, items[idx] ? items[idx] : "");
         poom_arduboy_set_cursor(6, y);
-        (void)poom_arduboy_print(items[idx] ? items[idx] : "");
+        (void)poom_arduboy_print(text);
 
         if (idx == s_list_selected)
         {
@@ -792,10 +807,18 @@ static void menu_tone_exit_(void)
 {
     poom_buz_theme_stop();
 
+    /* Unsubscribe before deleting the queue the callback posts to. */
     if (s_buttons_subscribed)
     {
         (void)poom_sbus_unsubscribe_cb("input/button", on_button_any_, NULL);
         s_buttons_subscribed = false;
+    }
+
+    if (s_btn_q != NULL)
+    {
+        QueueHandle_t q = s_btn_q;
+        s_btn_q = NULL;
+        vQueueDelete(q);
     }
 
     const uint8_t token = 1;
@@ -811,8 +834,10 @@ static void menu_tone_exit_(void)
  */
 static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
 {
+    QueueHandle_t q = s_btn_q;
+
     (void)user;
-    if (msg == NULL || msg->len < sizeof(button_event_msg_t))
+    if (msg == NULL || msg->len < sizeof(button_event_msg_t) || q == NULL)
     {
         return;
     }
@@ -825,24 +850,36 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
 
+    (void)xQueueSend(q, &ev, 0);
+}
+
+/**
+ * @brief Handles one button click on the app task.
+ *
+ * @param[in] ev Button event.
+ * @return false when the menu should exit.
+ */
+static bool handle_button_(const button_event_msg_t *ev_in)
+{
+    const button_event_msg_t ev = *ev_in;
+
     if (ev.button == BUTTON_B)
     {
         poom_buz_theme_stop();
         if (s_state == MENU_TONE_STATE_SOURCE)
         {
-            menu_tone_exit_();
-            return;
+            return false;
         }
         s_state = MENU_TONE_STATE_SOURCE;
         render_();
-        return;
+        return true;
     }
 
     if (s_state == MENU_TONE_STATE_INFO)
     {
         s_state = MENU_TONE_STATE_SOURCE;
         render_();
-        return;
+        return true;
     }
 
     if (s_state == MENU_TONE_STATE_SOURCE)
@@ -869,7 +906,7 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
             }
         }
         render_();
-        return;
+        return true;
     }
 
     if (s_state == MENU_TONE_STATE_PRESETS)
@@ -889,7 +926,7 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
             poom_buz_theme_init_melody(k_preset_map[s_list_selected]);
         }
         render_();
-        return;
+        return true;
     }
 
     if (s_state == MENU_TONE_STATE_SD_LIST)
@@ -905,7 +942,7 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
                 }
             }
             render_();
-            return;
+            return true;
         }
 
         if (ev.button == BUTTON_UP)
@@ -929,12 +966,46 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
             }
         }
         render_();
-        return;
+        return true;
     }
+    return true;
+}
+
+static void menu_tone_task_(void *arg)
+{
+    (void)arg;
+
+    render_();
+    for (;;)
+    {
+        button_event_msg_t ev;
+        QueueHandle_t q = s_btn_q;
+        if (q == NULL)
+        {
+            break;
+        }
+        if (xQueueReceive(q, &ev, portMAX_DELAY) != pdTRUE)
+        {
+            continue;
+        }
+        if (!handle_button_(&ev))
+        {
+            break;
+        }
+    }
+
+    menu_tone_exit_();
+    s_task = NULL;
+    vTaskDelete(NULL);
 }
 
 void app_buzzer_menu(void)
 {
+    if (s_task != NULL)
+    {
+        return;
+    }
+
     s_state = MENU_TONE_STATE_SOURCE;
     s_source_selected = 0;
     s_list_selected = 0;
@@ -943,11 +1014,29 @@ void app_buzzer_menu(void)
     s_info_line0[0] = '\0';
     s_info_line1[0] = '\0';
 
+    if (s_btn_q == NULL)
+    {
+        s_btn_q = xQueueCreate(MENU_TONE_QUEUE_LEN, sizeof(button_event_msg_t));
+        if (s_btn_q == NULL)
+        {
+            menu_tone_exit_();
+            return;
+        }
+    }
+
     if (!s_buttons_subscribed)
     {
-        (void)poom_sbus_subscribe_cb("input/button", on_button_any_, NULL);
+        if (!poom_sbus_subscribe_cb("input/button", on_button_any_, NULL))
+        {
+            menu_tone_exit_();
+            return;
+        }
         s_buttons_subscribed = true;
     }
 
-    render_();
+    if (xTaskCreate(menu_tone_task_, "menu_tone", MENU_TONE_TASK_STACK, NULL, MENU_TONE_TASK_PRIO, &s_task) != pdPASS)
+    {
+        s_task = NULL;
+        menu_tone_exit_();
+    }
 }

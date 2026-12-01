@@ -21,6 +21,9 @@
 #define POOM_WIFI_KARMA_PROMOTE_MIN_HITS  (6)
 #define POOM_WIFI_KARMA_PROMOTE_RATIO_PCT (60)
 #define POOM_WIFI_KARMA_SINGLE_MIN_HITS   (3)
+#define POOM_WIFI_KARMA_STOP_WAIT_MS      (4000)
+#define POOM_WIFI_KARMA_FCS_LEN           (4)
+#define POOM_WIFI_KARMA_MGMT_HDR_LEN      (24)
 
 #if CONFIG_POOM_WIFI_KARMA_ENABLE_LOG
     static const char *POOM_WIFI_KARMA_TAG = "poom_wifi_karma";
@@ -53,7 +56,7 @@ static int s_poom_wifi_karma_ssid_count = 0;
 static int s_poom_wifi_karma_ssid_index = 0;
 static uint32_t s_poom_wifi_karma_last_ap_switch_ms = 0;
 static uint32_t s_poom_wifi_karma_total_hits = 0;
-static bool s_poom_wifi_karma_running = false;
+static volatile bool s_poom_wifi_karma_running = false;
 static bool s_poom_wifi_karma_captive_mode = false;
 
 static TaskHandle_t s_poom_wifi_karma_main_task_handle = NULL;
@@ -219,14 +222,25 @@ static void poom_wifi_karma_probe_request_cb_(void *buffer, wifi_promiscuous_pkt
     }
 
     packet = (const wifi_promiscuous_pkt_t *)buffer;
-    if(packet->rx_ctrl.sig_len <= 26)
+
+    /* sig_len includes the 4-byte FCS: strip it before bounding the payload. */
+    if(packet->rx_ctrl.sig_len <= (POOM_WIFI_KARMA_MGMT_HDR_LEN + POOM_WIFI_KARMA_FCS_LEN))
     {
         return;
     }
 
-    payload = packet->payload + 24;
-    payload_length = packet->rx_ctrl.sig_len - 24;
-    if((payload_length <= 2) || (payload[0] != 0x00))
+    /* Require a management probe request: frame control byte is payload[0]
+     * (bits[3:2]=type, bits[7:4]=subtype). Mask off the version bits[1:0]:
+     * probe request == type 0 / subtype 4 == 0x40. */
+    if((packet->payload[0] & 0xFCU) != 0x40U)
+    {
+        return;
+    }
+
+    payload = packet->payload + POOM_WIFI_KARMA_MGMT_HDR_LEN;
+    payload_length = (int)packet->rx_ctrl.sig_len
+                     - POOM_WIFI_KARMA_MGMT_HDR_LEN - POOM_WIFI_KARMA_FCS_LEN;
+    if((payload_length < 2) || (payload[0] != 0x00))
     {
         return;
     }
@@ -234,7 +248,10 @@ static void poom_wifi_karma_probe_request_cb_(void *buffer, wifi_promiscuous_pkt
     {
         int ssid_len = payload[1];
 
-        if((ssid_len >= POOM_WIFI_KARMA_MIN_SSID_LEN) && (ssid_len <= POOM_WIFI_KARMA_MAX_SSID_LEN))
+        /* The SSID IE body must fit within the (FCS-stripped) payload. */
+        if((ssid_len >= POOM_WIFI_KARMA_MIN_SSID_LEN) &&
+           (ssid_len <= POOM_WIFI_KARMA_MAX_SSID_LEN) &&
+           (payload_length >= (2 + ssid_len)))
         {
             char ssid[POOM_WIFI_KARMA_MAX_SSID_LEN + 1] = {0};
             memcpy(ssid, payload + 2, (size_t)ssid_len);
@@ -352,6 +369,13 @@ esp_err_t poom_wifi_karma_start(void)
         return ESP_OK;
     }
 
+    /* Refuse to start while a previous task is still winding down, otherwise
+     * two tasks would share the globals. */
+    if(s_poom_wifi_karma_main_task_handle != NULL)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
     status = poom_wifi_ctrl_init_apsta();
     if(status != ESP_OK)
     {
@@ -392,7 +416,29 @@ esp_err_t poom_wifi_karma_start(void)
  */
 esp_err_t poom_wifi_karma_stop(void)
 {
+    bool was_captive;
+
     s_poom_wifi_karma_running = false;
+
+    /* Wait (bounded) for the task to notice the cleared flag and self-delete
+     * before touching the globals it reads, or tearing down Wi-Fi under it. */
+    if((s_poom_wifi_karma_main_task_handle != NULL) &&
+       (s_poom_wifi_karma_main_task_handle != xTaskGetCurrentTaskHandle()))
+    {
+        const TickType_t start = xTaskGetTickCount();
+        while((s_poom_wifi_karma_main_task_handle != NULL) &&
+              ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(POOM_WIFI_KARMA_STOP_WAIT_MS)))
+        {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if(s_poom_wifi_karma_main_task_handle != NULL)
+        {
+            POOM_PRINTF_W("Karma task did not exit in time");
+        }
+    }
+
+    was_captive = s_poom_wifi_karma_captive_mode;
+
     s_poom_wifi_karma_ssid_count = 0;
     s_poom_wifi_karma_ssid_index = 0;
     s_poom_wifi_karma_last_ap_switch_ms = 0;
@@ -404,9 +450,16 @@ esp_err_t poom_wifi_karma_stop(void)
     (void)poom_wifi_ctrl_set_promiscuous(false);
     (void)poom_wifi_ctrl_set_promiscuous_rx_cb(NULL);
 
-    if(s_poom_wifi_karma_captive_mode)
+    if(was_captive)
     {
         poom_wifi_captive_stop();
+    }
+    else
+    {
+        /* Rotating (non-captive) mode brought the SoftAP up via
+         * poom_wifi_ctrl_init_apsta()/ap_start() but never through the captive
+         * module, so tear the radio down here (captive_stop() does it above). */
+        (void)poom_wifi_ctrl_deinit();
     }
     poom_wifi_captive_set_ap_clone(NULL, false);
     s_poom_wifi_karma_captive_mode = false;

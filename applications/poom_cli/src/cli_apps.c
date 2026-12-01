@@ -26,6 +26,8 @@
 #include "ir_rcv.h"
 #include "ir_tx.h"
 #include "poom_ble_spam.h"
+#include "poom_drone_emul.h"
+#include "poom_http_load_test.h"
 #include "poom_ble_tracker.h"
 #include "poom_ble_gatt_dynamic.h"
 #include "poom_lua.h"
@@ -1802,7 +1804,7 @@ static int cli_apps_ir_send_code_(const cli_apps_ir_code_t* code)
         return 1;
     }
 
-    err = ir_tx_send(&transmitter, (ir_protocol_t)code->protocol, code->address, code->command);
+    err = ir_tx_send_press(&transmitter, (ir_protocol_t)code->protocol, code->address, code->command, false);
 
     (void)ir_tx_deinit(&transmitter);
 
@@ -1843,6 +1845,16 @@ static int cli_apps_stop_all_(void)
     cli_apps_stop_wifi_sta_(NULL);
     cli_apps_stop_ble_spam_();
     cli_apps_stop_ble_tracker_();
+    /* Also started from this console; leaving them up kept the radio
+     * transmitting under the next on-screen app. */
+    if(poom_drone_emul_is_running())
+    {
+        (void)poom_drone_emul_stop();
+    }
+    if(poom_http_load_test_is_running())
+    {
+        poom_http_load_test_stop();
+    }
 
     lua_running = poom_lua_is_running();
     if(lua_running)

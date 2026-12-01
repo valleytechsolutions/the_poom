@@ -16,6 +16,7 @@
 #include "button_driver.h"
 #include "esp_err.h"
 #include "esp_console.h"
+#include "esp_stdio.h"
 #include "esp_vfs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -356,6 +357,24 @@ static esp_err_t menu_cli_web_stdio_install_once_(void)
 }
 
 /**
+ * @brief Points stdout/stderr back at the system console.
+ *
+ * The redirect to /dev/pweb is global; without this every printf from every
+ * task (including BEAST > CLI) was silently dropped after leaving POOM WEB.
+ */
+static void menu_cli_web_stdio_restore_(void)
+{
+    if(!s_menu_cli_web_stdio_installed) {
+        return;
+    }
+    fflush(stdout);
+    fflush(stderr);
+    (void)freopen(ESP_VFS_DEV_CONSOLE, "w", stdout);
+    (void)freopen(ESP_VFS_DEV_CONSOLE, "w", stderr);
+    s_menu_cli_web_stdio_installed = false;
+}
+
+/**
  * @brief Initializes internal resources for this menu module.
  *
  * @return esp_err_t
@@ -399,6 +418,7 @@ static void menu_cli_web_exit_(void)
     s_menu_cli_web_exit_requested = false;
     s_menu_cli_web_stdio_send_enabled = false;
     menu_cli_web_stdio_flush_pending_();
+    menu_cli_web_stdio_restore_();
 
     if (s_menu_cli_web_task != NULL)
     {

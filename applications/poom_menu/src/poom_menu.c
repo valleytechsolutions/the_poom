@@ -110,6 +110,13 @@
 #define POOM_MENU_ANIM_SHIFT 0
 #endif
 
+#ifndef POOM_MENU_TASK_STACK
+#define POOM_MENU_TASK_STACK 6144
+#endif
+#ifndef POOM_MENU_DETACHED_POLL_MS
+#define POOM_MENU_DETACHED_POLL_MS 250
+#endif
+
 #ifndef POOM_MENU_FLASH_FRAMES
 #define POOM_MENU_FLASH_FRAMES 6
 #endif
@@ -162,6 +169,7 @@ typedef struct
 } poom_menu_submenu_t;
 
 static TaskHandle_t s_menu_task = NULL;
+static volatile poom_menu_action_fn s_pending_action = NULL;
 static bool s_detached = false;
 static bool s_input_subscribed = false;
 static bool s_ignore_exit_b_click;
@@ -171,6 +179,9 @@ static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 static volatile uint8_t s_arrow_tick = 0;
 static volatile uint8_t s_mode_index = 0;
 static volatile uint8_t s_flash_timer = 0;
+#if CONFIG_IDF_TARGET_ESP32C5
+static uint8_t s_sleep_choice = 0;
+#endif
 
 static volatile uint8_t s_sub_mode = 0;
 static volatile uint8_t s_sub_selected = 0;
@@ -330,6 +341,10 @@ static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
                             (((const uint8_t*)msg->data)[0] == MENU_IR_IDENTIFY_RESUME_TOKEN ||
                              ((const uint8_t*)msg->data)[0] == MENU_REMOTE_SUITE_RESUME_TOKEN);
     s_detached = false;
+    if (s_menu_task != NULL)
+    {
+        xTaskNotifyGive(s_menu_task);
+    }
     if (!s_input_subscribed)
     {
         (void)poom_sbus_subscribe_cb("input/button", on_button_any_, NULL);
@@ -769,7 +784,9 @@ static void action_sleep_(void)
 {
     power_reset_idle_();
     s_reorder_pick = 0U;
-    s_sub_selected = power_timeout_index_(s_sleep_timeout_seconds);
+    /* Own index for the timeout choice: reusing s_sub_selected moved the
+     * Settings cursor (e.g. onto DFU) when leaving with B. */
+    s_sleep_choice = power_timeout_index_(s_sleep_timeout_seconds);
     s_screen = POOM_MENU_SCREEN_SLEEP_TIME;
 }
 
@@ -1665,16 +1682,13 @@ static void render_sleep_time_(void)
     const bool time_selected = (s_reorder_pick == 0U);
     const bool sleep_selected = !time_selected;
 
-    if(s_sub_selected > 4U)
-    {
-        s_sub_selected = 0U;
-    }
+    const uint8_t choice = (s_sleep_choice > 4U) ? 0U : s_sleep_choice;
     if(s_reorder_pick > 1U)
     {
         s_reorder_pick = 0U;
     }
     (void)snprintf(time_line, sizeof(time_line), "TIME  %s",
-                   power_timeout_label_(power_timeout_from_index_(s_sub_selected)));
+                   power_timeout_label_(power_timeout_from_index_(choice)));
 
     poom_arduboy_clear();
     draw_header_("SLEEP");
@@ -1828,7 +1842,14 @@ static void submenu_select_(void)
     poom_menu_action_fn fn = sub->items[app_index].on_select;
     if (fn != NULL)
     {
-        fn();
+        /* Run the action on the menu task, not here on the sbus dispatcher:
+         * app launches settle for 180 ms and may start radios, which used to
+         * freeze every button (and ran on the dispatcher's small stack). */
+        s_pending_action = fn;
+        if (s_menu_task != NULL)
+        {
+            xTaskNotifyGive(s_menu_task);
+        }
     }
 
     s_flash_timer = POOM_MENU_FLASH_FRAMES;
@@ -1893,8 +1914,8 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
         }
         else if((ev.button == BUTTON_A) && (s_reorder_pick == 0U))
         {
-            s_sub_selected = (uint8_t)((s_sub_selected + 1U) % 5U);
-            s_sleep_timeout_seconds = power_timeout_from_index_(s_sub_selected);
+            s_sleep_choice = (uint8_t)((s_sleep_choice + 1U) % 5U);
+            s_sleep_timeout_seconds = power_timeout_from_index_(s_sleep_choice);
             power_save_timeout_();
         }
         return;
@@ -2038,11 +2059,21 @@ static void menu_task_(void *arg)
 
     for (;;)
     {
+        const poom_menu_action_fn action = s_pending_action;
+        if (action != NULL)
+        {
+            s_pending_action = NULL;
+            action();
+            continue;
+        }
+
         s_arrow_tick++;
 
         if (s_detached)
         {
-            vTaskDelay(k_yield_delay);
+            /* Sleep until resume (or a queued action) instead of waking every
+             * 1 ms for the whole lifetime of every app. */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POOM_MENU_DETACHED_POLL_MS));
             continue;
         }
 
@@ -2111,7 +2142,8 @@ void app_poom_menu_principal(void)
     power_load_timeout_();
 #endif
 
-    (void)xTaskCreate(menu_task_, "poom_menu", 4096, NULL, 5, &s_menu_task);
+    /* App actions (and their show() init) now run on this task: 6 KB. */
+    (void)xTaskCreate(menu_task_, "poom_menu", POOM_MENU_TASK_STACK, NULL, 5, &s_menu_task);
 
     (void)poom_sbus_register_topic(POOM_MENU_RESUME_TOPIC);
     (void)poom_sbus_subscribe_cb(POOM_MENU_RESUME_TOPIC, on_menu_resume_, NULL);

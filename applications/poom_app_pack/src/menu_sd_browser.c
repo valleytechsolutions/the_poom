@@ -28,7 +28,7 @@
 #define MENU_SD_SBUS_USER      "menu_sd"
 
 #define MENU_SD_REFRESH_MS (140U)
-#define MENU_SD_STACK      (2048U)
+#define MENU_SD_STACK      (4096U)
 #define MENU_SD_PRIO       (4U)
 
 #define MENU_SD_HEADER_H        (11)

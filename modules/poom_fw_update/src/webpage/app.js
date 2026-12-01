@@ -1,8 +1,3 @@
-$(document).ready(function()
-{
-  getUpdateStatus();
-});
-
 let firmware_succcess = false;
 
 // Función para obtener información del archivo seleccionado
@@ -81,4 +76,11 @@ function getUpdateStatus() {
     };
 
     xhr.send(JSON.stringify({ "ota_update_status": true }));
+}
+
+// app.js loads async, so the DOM may already be ready.
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", getUpdateStatus);
+} else {
+  getUpdateStatus();
 }

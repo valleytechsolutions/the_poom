@@ -11,6 +11,13 @@
 #include "poom_sbus.h"
 #include "poom_secrets_store.h"
 #include "poom_wii.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+/* poom_wii_start/stop now bring the whole BT stack up/down, which must not
+ * run on the sbus dispatcher, so they run on a short-lived worker task. */
+#define MENU_AIR_BLE_WORKER_STACK (4096U)
+#define MENU_AIR_BLE_WORKER_PRIO (4U)
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 #define MENU_AIR_BLE_REDRAW_TOPIC "menu_air_ble/redraw"
@@ -152,6 +159,7 @@ static uint8_t s_air_ble_ascii_selected = 0U;
 static uint8_t s_air_ble_edit_binding = 0U;
 static uint8_t s_air_ble_button_down_mask = 0U;
 static menu_air_ble_binding_t s_air_ble_bindings[6];
+static volatile bool s_air_ble_worker_busy = false;
 
 static void menu_air_ble_on_button_event_(const poom_sbus_msg_t *msg, void *user);
 static void menu_air_ble_on_redraw_(const poom_sbus_msg_t *msg, void *user);
@@ -768,7 +776,7 @@ static void menu_air_ble_apply_click_(const menu_air_ble_binding_t *binding)
     }
 }
 
-static void menu_air_ble_enter_running_(void)
+static void menu_air_ble_enter_running_now_(void)
 {
     if (s_air_ble_init_ok && s_air_ble_initialized)
     {
@@ -777,10 +785,78 @@ static void menu_air_ble_enter_running_(void)
 
     s_air_ble_button_down_mask = 0U;
     s_air_ble_screen = MENU_AIR_BLE_SCREEN_RUNNING;
-    menu_air_ble_draw_current_();
+    menu_air_ble_request_redraw_();
+}
+
+static void menu_air_ble_exit_now_(void);
+
+typedef enum
+{
+    MENU_AIR_BLE_WORK_START = 1,
+    MENU_AIR_BLE_WORK_EXIT,
+} menu_air_ble_work_t;
+
+static void menu_air_ble_do_work_(menu_air_ble_work_t work)
+{
+    if (work == MENU_AIR_BLE_WORK_START)
+    {
+        menu_air_ble_enter_running_now_();
+    }
+    else if (work == MENU_AIR_BLE_WORK_EXIT)
+    {
+        menu_air_ble_exit_now_();
+    }
+}
+
+static void menu_air_ble_worker_task_(void *arg)
+{
+    const menu_air_ble_work_t work = (menu_air_ble_work_t)(uintptr_t)arg;
+
+    menu_air_ble_do_work_(work);
+
+    if (work != MENU_AIR_BLE_WORK_EXIT)
+    {
+        /* EXIT clears the flag itself before resuming the menu. */
+        s_air_ble_worker_busy = false;
+    }
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief Runs a BT start/stop action off the sbus dispatcher.
+ */
+static void menu_air_ble_run_async_(menu_air_ble_work_t work)
+{
+    if (s_air_ble_worker_busy)
+    {
+        return;
+    }
+
+    s_air_ble_worker_busy = true;
+    if (xTaskCreate(menu_air_ble_worker_task_,
+                    "air_ble_wrk",
+                    MENU_AIR_BLE_WORKER_STACK,
+                    (void *)(uintptr_t)work,
+                    MENU_AIR_BLE_WORKER_PRIO,
+                    NULL) != pdPASS)
+    {
+        /* Fall back to doing it inline rather than getting stuck. */
+        menu_air_ble_do_work_(work);
+        s_air_ble_worker_busy = false;
+    }
+}
+
+static void menu_air_ble_enter_running_(void)
+{
+    menu_air_ble_run_async_(MENU_AIR_BLE_WORK_START);
 }
 
 static void menu_air_ble_exit_(void)
+{
+    menu_air_ble_run_async_(MENU_AIR_BLE_WORK_EXIT);
+}
+
+static void menu_air_ble_exit_now_(void)
 {
     s_air_ble_button_down_mask = 0U;
 
@@ -804,6 +880,7 @@ static void menu_air_ble_exit_(void)
 
     poom_wii_key_release_all();
     poom_wii_stop();
+    s_air_ble_worker_busy = false;
 
     {
         const uint8_t token = 1U;
@@ -1007,6 +1084,12 @@ static void menu_air_ble_on_button_event_(const poom_sbus_msg_t *msg, void *user
     }
 
     (void)memcpy(&ev, msg->data, sizeof(ev));
+
+    if (s_air_ble_worker_busy)
+    {
+        /* BT start/exit in progress: ignore input until it settles. */
+        return;
+    }
 
     if (s_air_ble_screen == MENU_AIR_BLE_SCREEN_RUNNING)
     {

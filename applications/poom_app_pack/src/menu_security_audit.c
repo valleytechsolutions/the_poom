@@ -407,9 +407,10 @@ static int64_t sa_now_ms_(void) { return esp_timer_get_time() / 1000; }
 
 static void sa_wake_(void)
 {
-    if (s_task != NULL)
+    TaskHandle_t task = s_task;
+    if (task != NULL)
     {
-        (void)xTaskNotifyGive(s_task);
+        (void)xTaskNotifyGive(task);
     }
 }
 

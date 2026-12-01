@@ -43,6 +43,7 @@ static esp_err_t poom_sd_browser_storage_clear_items_(poom_sd_browser_storage_t*
     free(storage->items);
     storage->items = NULL;
     storage->items_count = 0U;
+    storage->items_capacity = 0U;
     storage->selected_index = 0U;
 
     return ESP_OK;
@@ -133,27 +134,19 @@ static esp_err_t poom_sd_browser_storage_resolve_entry_info_(
 
     if(d_type == DT_REG)
     {
+        /* Size is read lazily for the selected file only. */
         *out_is_dir = false;
-    }
-    else
-    {
-        stat_ret = stat(path, &st);
-        if(stat_ret != 0)
-        {
-            return ESP_FAIL;
-        }
-
-        *out_is_dir = S_ISDIR(st.st_mode);
-        if(S_ISREG(st.st_mode))
-        {
-            *out_size = (size_t)st.st_size;
-        }
-
         return ESP_OK;
     }
 
     stat_ret = stat(path, &st);
-    if(stat_ret == 0)
+    if(stat_ret != 0)
+    {
+        return ESP_FAIL;
+    }
+
+    *out_is_dir = S_ISDIR(st.st_mode);
+    if(S_ISREG(st.st_mode))
     {
         *out_size = (size_t)st.st_size;
     }
@@ -184,15 +177,27 @@ static esp_err_t poom_sd_browser_storage_append_item_(
         return ESP_ERR_INVALID_ARG;
     }
 
-    new_items = (poom_sd_browser_storage_item_t*)realloc(
-        storage->items,
-        (storage->items_count + 1U) * sizeof(poom_sd_browser_storage_item_t));
-    if(new_items == NULL)
+    if(strlen(name) >= sizeof(item->name))
     {
-        return ESP_ERR_NO_MEM;
+        return ESP_ERR_INVALID_SIZE;
     }
 
-    storage->items = new_items;
+    if(storage->items_count >= storage->items_capacity)
+    {
+        size_t new_capacity = (storage->items_capacity == 0U) ? 16U : (storage->items_capacity * 2U);
+
+        new_items = (poom_sd_browser_storage_item_t*)realloc(
+            storage->items,
+            new_capacity * sizeof(poom_sd_browser_storage_item_t));
+        if(new_items == NULL)
+        {
+            return ESP_ERR_NO_MEM;
+        }
+
+        storage->items = new_items;
+        storage->items_capacity = new_capacity;
+    }
+
     item = &storage->items[storage->items_count];
 
     (void)strlcpy(item->name, name, sizeof(item->name));
@@ -375,6 +380,9 @@ esp_err_t poom_sd_browser_storage_reload(poom_sd_browser_storage_t* storage,
         return err;
     }
 
+    storage->filter = filter;
+    storage->filter_ctx = user_ctx;
+
     dir = opendir(storage->current_path);
     if(dir == NULL)
     {
@@ -388,6 +396,12 @@ esp_err_t poom_sd_browser_storage_reload(poom_sd_browser_storage_t* storage,
         size_t file_size = 0U;
 
         if(poom_sd_browser_storage_skip_entry_(entry->d_name))
+        {
+            continue;
+        }
+
+        /* Never list a truncated name: it would open a different path. */
+        if(strlen(entry->d_name) > POOM_SD_BROWSER_STORAGE_MAX_NAME_LEN)
         {
             continue;
         }
@@ -552,7 +566,7 @@ esp_err_t poom_sd_browser_storage_enter_selected(poom_sd_browser_storage_t* stor
     storage->selected_index = 0U;
     *out_is_file = false;
 
-    return poom_sd_browser_storage_reload(storage, NULL, NULL);
+    return poom_sd_browser_storage_reload(storage, storage->filter, storage->filter_ctx);
 }
 
 /**
@@ -578,7 +592,7 @@ esp_err_t poom_sd_browser_storage_go_parent(poom_sd_browser_storage_t* storage)
     }
 
     storage->selected_index = 0U;
-    return poom_sd_browser_storage_reload(storage, NULL, NULL);
+    return poom_sd_browser_storage_reload(storage, storage->filter, storage->filter_ctx);
 }
 
 /**

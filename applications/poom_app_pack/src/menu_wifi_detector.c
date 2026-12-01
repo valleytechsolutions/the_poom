@@ -183,6 +183,8 @@ static int     s_hs_opt_index;        /* selected line in the HS-options menu */
 static volatile bool s_deauth_active;
 static volatile bool s_deauth_start_requested;
 static volatile bool s_deauth_stop_requested;
+/* Alias keyboard ACCEPT does an NVS write: serviced on the task, not the cb. */
+static volatile bool s_alias_accept_requested;
 static uint8_t s_deauth_client[6];
 /* Multi-client (round-robin) selection set. */
 #define MENU_WIFI_DETECTOR_MAX_SEL (POOM_WIFI_ATTACKS_MAX_CLIENTS)
@@ -1490,7 +1492,8 @@ static void menu_wifi_detector_enter_alias_(void)
                           sizeof(s_alias_buffer),
                           record->ssid);
     s_screen = MENU_WIFI_DETECTOR_SCREEN_ALIAS;
-    poom_ui_keyboard_draw(&s_alias_keyboard);
+    /* enter_alias_ runs in the button callback; let the task draw the keyboard. */
+    s_input_dirty = true;
 }
 
 static void menu_wifi_detector_accept_alias_(void)
@@ -1872,6 +1875,11 @@ static void menu_wifi_detector_task_(void *arg)
             s_deauth_stop_requested = false;
             menu_wifi_detector_stop_deauth_();
         }
+        if(s_alias_accept_requested)
+        {
+            s_alias_accept_requested = false;
+            menu_wifi_detector_accept_alias_();
+        }
 
         if((s_screen == MENU_WIFI_DETECTOR_SCREEN_SCAN) ||
            (s_screen == MENU_WIFI_DETECTOR_SCREEN_DETAIL))
@@ -2137,11 +2145,13 @@ static void menu_wifi_detector_button_cb_(const poom_sbus_msg_t *msg, void *user
         action = poom_ui_keyboard_handle_button(&s_alias_keyboard, event.button);
         if(action == POOM_UI_KEYBOARD_ACTION_ACCEPT)
         {
-            menu_wifi_detector_accept_alias_();
+            /* NVS write runs on the task. */
+            s_alias_accept_requested = true;
         }
         else
         {
-            poom_ui_keyboard_draw(&s_alias_keyboard);
+            /* Redraw the keyboard on the task, not in this callback. */
+            s_input_dirty = true;
         }
         return;
     }

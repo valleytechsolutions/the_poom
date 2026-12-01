@@ -73,6 +73,9 @@ const char* poom_game_store_catalog_url(void);
 /** Synchronizes the system clock before certificate validation. */
 esp_err_t poom_game_store_sync_time(void);
 
+/** Stops SNTP if poom_game_store_sync_time() started it (no-op otherwise). */
+void poom_game_store_stop_time_sync(void);
+
 /** Downloads and parses the remote catalog. */
 esp_err_t poom_game_store_fetch_catalog(poom_game_store_catalog_t* out_catalog);
 

@@ -7,6 +7,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_err.h"
 #include "bsp_pong.h"
 #include "ws2812.h"
@@ -26,6 +27,7 @@
 #define POOM_LED_RAINBOW_INIT_BRIGHTNESS         (30U)
 #define POOM_LED_RAINBOW_ANIM_BRIGHTNESS         (64U)
 #define POOM_LED_RAINBOW_ANIM_DELAY_MS           (20U)
+#define POOM_LED_RAINBOW_STOP_TIMEOUT_MS         (200U)
 #define POOM_LED_RAINBOW_BOOT_BLINK_COUNT        (2U)
 #define POOM_LED_RAINBOW_BOOT_BLINK_DELAY_MS     (150U)
 #define POOM_LED_RAINBOW_BOOT_LED_INDEX          (0U)
@@ -39,6 +41,9 @@ static ws2812_strip_t s_strip;
 static TaskHandle_t s_led_task = NULL;
 static bool s_initialized = false;
 static bool s_boot_blink_done = false;
+static volatile bool s_stop_requested = false;
+static SemaphoreHandle_t s_task_done = NULL;
+static StaticSemaphore_t s_task_done_buf;
 
 /**
  * @brief Converts wheel position into RGB color.
@@ -127,7 +132,7 @@ static void poom_led_rainbow_task_(void *arg)
         }
     }
 
-    while (1)
+    while (!s_stop_requested)
     {
         for (int i = 0; i < s_strip.led_count; ++i)
         {
@@ -145,8 +150,11 @@ static void poom_led_rainbow_task_(void *arg)
 
         (void)ws2812_show(&s_strip);
         ++base;
-        vTaskDelay(delay_ticks);
+        (void)ulTaskNotifyTake(pdTRUE, delay_ticks);
     }
+
+    (void)xSemaphoreGive(s_task_done);
+    vTaskDelete(NULL);
 }
 
 void poom_led_rainbow_init(void)
@@ -197,6 +205,13 @@ bool poom_led_rainbow_start(void)
         }
     }
 
+    if (s_task_done == NULL)
+    {
+        s_task_done = xSemaphoreCreateBinaryStatic(&s_task_done_buf);
+    }
+    (void)xSemaphoreTake(s_task_done, 0);
+    s_stop_requested = false;
+
     ok = xTaskCreate(poom_led_rainbow_task_,
                      POOM_LED_RAINBOW_TASK_NAME,
                      POOM_LED_RAINBOW_TASK_STACK_SIZE,
@@ -209,16 +224,25 @@ bool poom_led_rainbow_start(void)
 
 void poom_led_rainbow_stop(void)
 {
-    if (s_initialized)
-    {
-        poom_led_rainbow_clear_all_();
-    }
-
     if (s_led_task != NULL)
     {
         TaskHandle_t task = s_led_task;
+
+        /* Let the task finish its current frame and exit before the LEDs are
+         * cleared, so it cannot overwrite the cleared frame. */
+        s_stop_requested = true;
+        (void)xTaskNotifyGive(task);
+        if ((task != xTaskGetCurrentTaskHandle()) &&
+            (xSemaphoreTake(s_task_done, pdMS_TO_TICKS(POOM_LED_RAINBOW_STOP_TIMEOUT_MS)) != pdTRUE))
+        {
+            vTaskDelete(task);
+        }
         s_led_task = NULL;
-        vTaskDelete(task);
+    }
+
+    if (s_initialized)
+    {
+        poom_led_rainbow_clear_all_();
     }
 }
 

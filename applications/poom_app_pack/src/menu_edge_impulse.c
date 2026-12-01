@@ -431,11 +431,15 @@ void menu_edge_impulse_show(void)
 
     if(s_menu_edge_impulse_status_task == NULL)
     {
-        (void)xTaskCreate(menu_edge_impulse_status_task_,
-                          "menu_ei_status",
-                          MENU_EDGE_IMPULSE_STATUS_STACK,
-                          NULL,
-                          MENU_EDGE_IMPULSE_STATUS_PRIO,
-                          &s_menu_edge_impulse_status_task);
+        if(xTaskCreate(menu_edge_impulse_status_task_,
+                       "menu_ei_status",
+                       MENU_EDGE_IMPULSE_STATUS_STACK,
+                       NULL,
+                       MENU_EDGE_IMPULSE_STATUS_PRIO,
+                       &s_menu_edge_impulse_status_task) != pdPASS)
+        {
+            s_menu_edge_impulse_status_task = NULL;
+            (void)menu_edge_impulse_exit_();
+        }
     }
 }

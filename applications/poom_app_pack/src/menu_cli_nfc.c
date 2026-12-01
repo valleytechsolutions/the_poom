@@ -152,6 +152,10 @@ static void menu_cli_nfc_task_(void *task_arg)
             s_menu_cli_nfc_active = false;
             s_menu_cli_nfc_exit_requested = false;
             cli_poom_apps_stop_all();
+            /* Stop accepting console commands before the NFC controller goes
+             * away, so a command typed after leaving cannot drive it. The
+             * pause waits (bounded) for a command that is already running. */
+            poom_console_pause();
             poom_nfc_controller_stop();
 
             if (s_menu_cli_nfc_buttons_subscribed)
@@ -217,18 +221,41 @@ void menu_cli_nfc(void)
 
     if (s_menu_cli_nfc_console_task == NULL)
     {
-        (void)xTaskCreate(menu_cli_nfc_console_task_,
-                         "menu_cli_nfc_cli",
-                         MENU_CLI_NFC_CONSOLE_STACK,
-                         NULL,
-                         MENU_CLI_NFC_PRIO,
-                         &s_menu_cli_nfc_console_task);
+        if (xTaskCreate(menu_cli_nfc_console_task_,
+                        "menu_cli_nfc_cli",
+                        MENU_CLI_NFC_CONSOLE_STACK,
+                        NULL,
+                        MENU_CLI_NFC_PRIO,
+                        &s_menu_cli_nfc_console_task) != pdPASS)
+        {
+            s_menu_cli_nfc_console_task = NULL;
+        }
+    }
+    else if (poom_console_is_paused())
+    {
+        /* The console task outlives the menu; it was paused on last exit. */
+        poom_console_resume();
     }
 
-    (void)xTaskCreate(menu_cli_nfc_task_,
-                     "menu_cli_nfc",
-                     MENU_CLI_NFC_UI_STACK,
-                     NULL,
-                     MENU_CLI_NFC_PRIO,
-                     &s_menu_cli_nfc_task);
+    if (xTaskCreate(menu_cli_nfc_task_,
+                    "menu_cli_nfc",
+                    MENU_CLI_NFC_UI_STACK,
+                    NULL,
+                    MENU_CLI_NFC_PRIO,
+                    &s_menu_cli_nfc_task) != pdPASS)
+    {
+        s_menu_cli_nfc_task = NULL;
+        s_menu_cli_nfc_active = false;
+        if (s_menu_cli_nfc_console_task != NULL)
+        {
+            poom_console_pause();
+        }
+        if (s_menu_cli_nfc_buttons_subscribed)
+        {
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_cli_nfc_button_cb_, s_menu_cli_nfc_sbus_user);
+            s_menu_cli_nfc_buttons_subscribed = false;
+        }
+        const uint8_t token = 1;
+        (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+    }
 }

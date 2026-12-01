@@ -6,6 +6,7 @@ set(COMPONENT_REQUIRES
     poom_menu
     poom_nfc
     poom_sbus
+    poom_arduboy_display
     poom_cli
 )
 set(COMPONENT_PRIV_REQUIRES )

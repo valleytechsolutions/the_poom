@@ -2305,13 +2305,18 @@ static void menu_poom_wifi_arp_button_cb_(const poom_sbus_msg_t* msg, void* user
            (s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_PORT_SWEEP_WAIT) ||
            (s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_PORT_SWEEP_LIST))
         {
-            if(s_menu_poom_wifi_arp_status_task == NULL)
+            /* B from a scan/sweep screen cancels any worker and returns to the
+             * ARP main menu rather than leaving the app. */
+            s_menu_poom_wifi_arp_host_scan_return_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
+            if(menu_net_workers_busy_())
             {
-                (void)menu_poom_wifi_arp_exit_();
+                menu_net_cancel_(true);
+                s_net_back_pending = true;
             }
             else
             {
-                s_menu_poom_wifi_arp_exit_requested = true;
+                menu_net_cancel_(false);
+                s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
             }
             return;
         }

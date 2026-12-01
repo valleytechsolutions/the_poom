@@ -129,9 +129,11 @@ static void poom_btn_sound_task_(void *arg)
  */
 static void poom_btn_sound_on_button_(const poom_sbus_msg_t *msg, void *user)
 {
+    QueueHandle_t q = s_q;
+
     (void)user;
 
-    if ((msg == NULL) || (msg->len < sizeof(button_event_msg_t)) || (s_q == NULL))
+    if ((msg == NULL) || (msg->len < sizeof(button_event_msg_t)) || (q == NULL))
     {
         return;
     }
@@ -145,7 +147,7 @@ static void poom_btn_sound_on_button_(const poom_sbus_msg_t *msg, void *user)
     }
 
     poom_btn_sound_req_t req = {.button = ev.button, .ts_ms = ev.ts_ms};
-    (void)xQueueSend(s_q, &req, 0);
+    (void)xQueueSend(q, &req, 0);
 }
 
 /**
@@ -206,6 +208,8 @@ static void poom_btn_sound_stop_(void)
     {
         vTaskDelete(s_task);
         s_task = NULL;
+        /* The task may have been deleted mid-click with the PWM still on. */
+        buzzer_tone(0U, 0U);
     }
 
     if (s_q != NULL)

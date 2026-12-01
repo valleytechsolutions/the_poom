@@ -882,6 +882,8 @@ const char* poom_game_store_catalog_url(void)
     return POOM_GAME_STORE_CATALOG_URL;
 }
 
+static bool s_poom_game_store_sntp_started = false;
+
 esp_err_t poom_game_store_sync_time(void)
 {
     time_t now = 0;
@@ -899,6 +901,11 @@ esp_err_t poom_game_store_sync_time(void)
     {
         return err;
     }
+    if(err == ESP_OK)
+    {
+        /* Only stop SNTP later when this module started it. */
+        s_poom_game_store_sntp_started = true;
+    }
 
     err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(POOM_GAME_STORE_NTP_TIMEOUT_MS));
     if(err != ESP_OK)
@@ -908,6 +915,15 @@ esp_err_t poom_game_store_sync_time(void)
 
     (void)time(&now);
     return (now >= POOM_GAME_STORE_VALID_TIME) ? ESP_OK : ESP_ERR_INVALID_STATE;
+}
+
+void poom_game_store_stop_time_sync(void)
+{
+    if(s_poom_game_store_sntp_started)
+    {
+        esp_netif_sntp_deinit();
+        s_poom_game_store_sntp_started = false;
+    }
 }
 
 static esp_err_t poom_game_store_parse_catalog_(const char* json,

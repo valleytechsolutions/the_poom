@@ -24,7 +24,8 @@
 #define MENU_TV_OFF_TASK_PRIORITY (4U)
 #define MENU_TV_OFF_BUTTON_QUEUE_DEPTH (4U)
 #define MENU_TV_OFF_STATUS_HOLD_MS (900U)
-#define MENU_TV_OFF_SEND_GAP_MS (110U)
+/* Idle gap after a frame has fully left the LED (ir_tx_send_press waits for TX done). */
+#define MENU_TV_OFF_SEND_GAP_MS (60U)
 
 #define MENU_TV_OFF_HEADER_H (11)
 #define MENU_TV_OFF_BOX_Y (12)
@@ -292,7 +293,7 @@ static bool menu_tv_off_send_all_(ir_tx_handle_t* transmitter, QueueHandle_t but
         const menu_tv_off_code_t* code = &s_menu_tv_off_codes[i];
         menu_tv_off_draw_progress_(i, code);
 
-        esp_err_t err = ir_tx_send(transmitter, code->protocol, code->address, code->command);
+        esp_err_t err = ir_tx_send_press(transmitter, code->protocol, code->address, code->command, false);
         if(err != ESP_OK)
         {
             menu_tv_off_draw_status_("SEND FAIL", ir_protocol_name(code->protocol), "B:STOP");

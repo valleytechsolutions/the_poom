@@ -24,6 +24,9 @@ typedef struct
  */
 bool poom_lua_buttons_poll(poom_lua_button_event_t* out_event, uint32_t timeout_ms);
 
+/** True once the running script was asked to stop (B button or poom_lua_request_stop). */
+bool poom_lua_stop_requested(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -153,7 +153,10 @@ static bool hs_nvs_get_cracked_(const uint8_t bssid[6], char *pw, size_t pwsz)
             const uint8_t el = blob[0];
             if ((size_t)(1U + el) < blen)
             {
-                (void)snprintf(pw, pwsz, "%s", (const char *)(blob + 1U + el));
+                /* The blob's password bytes are not guaranteed NUL-terminated;
+                 * bound the copy to the bytes that actually follow. */
+                const int pw_bytes = (int)(blen - (size_t)(1U + el));
+                (void)snprintf(pw, pwsz, "%.*s", pw_bytes, (const char *)(blob + 1U + el));
                 ok = true;
             }
         }

@@ -1079,7 +1079,8 @@ static void menu_deauth_detector_button_cb_(const poom_sbus_msg_t *msg, void *us
         return;
     }
 
-    if(!s_menu_deauth_detector_active || (s_menu_deauth_detector_task == NULL))
+    TaskHandle_t task = s_menu_deauth_detector_task;
+    if(!s_menu_deauth_detector_active || (task == NULL))
     {
         return;
     }
@@ -1104,7 +1105,7 @@ static void menu_deauth_detector_button_cb_(const poom_sbus_msg_t *msg, void *us
     }
     if(input != 0U)
     {
-        (void)xTaskNotify(s_menu_deauth_detector_task, input, eSetBits);
+        (void)xTaskNotify(task, input, eSetBits);
     }
 
 }

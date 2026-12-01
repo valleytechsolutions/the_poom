@@ -1027,7 +1027,8 @@ static void menu_btn_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         return;
     }
-    if (!s_menu_active || (s_btn_q == NULL))
+    QueueHandle_t q = s_btn_q;
+    if (!s_menu_active || (q == NULL))
     {
         return;
     }
@@ -1041,7 +1042,7 @@ static void menu_btn_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     }
 
     menu_drone_scan_btn_msg_t out = {.button = ev.button, .event = ev.event};
-    (void)xQueueSend(s_btn_q, &out, 0U);
+    (void)xQueueSend(q, &out, 0U);
 }
 
 /**
@@ -1100,17 +1101,19 @@ static void menu_exit_(void)
         }
     }
 
+    /* Unsubscribe first: it waits for an in-flight callback, which may be
+     * about to post to s_btn_q. */
+    if (s_buttons_subscribed)
+    {
+        (void)poom_sbus_unsubscribe_cb("input/button", menu_btn_cb_, s_sbus_user);
+        s_buttons_subscribed = false;
+    }
+
     if (s_btn_q != NULL)
     {
         QueueHandle_t q = s_btn_q;
         s_btn_q = NULL;
         vQueueDelete(q);
-    }
-
-    if (s_buttons_subscribed)
-    {
-        (void)poom_sbus_unsubscribe_cb("input/button", menu_btn_cb_, s_sbus_user);
-        s_buttons_subscribed = false;
     }
 
     menu_free_devices_();

@@ -949,6 +949,12 @@ static void menu_handshake_crack_button_cb_(const poom_sbus_msg_t *msg, void *us
     {
         return;
     }
+    /* Guard against a callback racing teardown: the session macros all
+     * dereference s_session, which session_close_() frees. */
+    if (!s_active || (s_session == NULL))
+    {
+        return;
+    }
     (void)memcpy(&ev, msg->data, sizeof(ev));
     if (ev.event != BUTTON_SINGLE_CLICK)
     {

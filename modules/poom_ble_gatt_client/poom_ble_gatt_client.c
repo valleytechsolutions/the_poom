@@ -69,6 +69,7 @@ typedef struct
 static void poom_ble_gatt_client_profile_event_handler_(esp_gattc_cb_event_t event,
                                                   esp_gatt_if_t gattc_if,
                                                   esp_ble_gattc_cb_param_t *param);
+static void poom_ble_gatt_client_resume_scan_(void);
 static void poom_ble_gatt_client_gap_event_handler_(esp_gap_ble_cb_event_t event,
                                               esp_ble_gap_cb_param_t *param);
 static void poom_ble_gatt_client_gattc_event_handler_(esp_gattc_cb_event_t event,
@@ -91,6 +92,7 @@ typedef struct
     bool is_connected;
     bool server_attached;
     bool started;
+    volatile bool stopping;
     bool scan_params_set;
     esp_bt_uuid_t remote_filter_service_uuid;
     esp_bt_uuid_t remote_filter_char_uuid;
@@ -110,6 +112,7 @@ static poom_ble_gatt_client_state_t *s_state = NULL;
 #define s_is_connected                (s_state->is_connected)
 #define s_server_attached             (s_state->server_attached)
 #define s_started                     (s_state->started)
+#define s_stopping                    (s_state->stopping)
 #define s_scan_params_set             (s_state->scan_params_set)
 #define s_remote_filter_service_uuid  (s_state->remote_filter_service_uuid)
 #define s_remote_filter_char_uuid     (s_state->remote_filter_char_uuid)
@@ -584,6 +587,11 @@ static void poom_ble_gatt_client_profile_event_handler_(esp_gattc_cb_event_t eve
             if (p->open.status != ESP_GATT_OK)
             {
                 POOM_BLE_GATT_CLIENT_PRINTF_E("open failed status=%d", p->open.status);
+                /* s_is_connected was set optimistically when the open was
+                 * issued; clear it and go back to scanning. */
+                s_is_connected = false;
+                s_server_attached = false;
+                poom_ble_gatt_client_resume_scan_();
             }
             else
             {
@@ -795,6 +803,7 @@ static void poom_ble_gatt_client_profile_event_handler_(esp_gattc_cb_event_t eve
             s_is_connected = false;
             s_server_attached = false;
             POOM_BLE_GATT_CLIENT_PRINTF_I("disconnect reason=%d", p->disconnect.reason);
+            poom_ble_gatt_client_resume_scan_();
             break;
 
         default:
@@ -804,6 +813,24 @@ static void poom_ble_gatt_client_profile_event_handler_(esp_gattc_cb_event_t eve
     if (s_event_cb.handler_client_cb != NULL)
     {
         s_event_cb.handler_client_cb(event, gattc_if, param);
+    }
+}
+
+/**
+ * @brief Restarts scanning after a failed open or a disconnect, unless the
+ *        client is stopping.
+ */
+static void poom_ble_gatt_client_resume_scan_(void)
+{
+    if ((s_state == NULL) || s_stopping || !s_started)
+    {
+        return;
+    }
+
+    esp_err_t ret = esp_ble_gap_start_scanning(POOM_BLE_GATT_CLIENT_SCAN_DURATION_SEC_DEFAULT);
+    if (ret != ESP_OK)
+    {
+        POOM_BLE_GATT_CLIENT_PRINTF_W("scan restart failed: %s", esp_err_to_name(ret));
     }
 }
 
@@ -1132,6 +1159,7 @@ esp_err_t poom_ble_gatt_client_stop(void)
         return ESP_OK;
     }
 
+    s_stopping = true;
     s_is_connected = false;
     s_server_attached = false;
 

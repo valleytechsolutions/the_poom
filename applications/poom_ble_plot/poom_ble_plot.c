@@ -82,6 +82,7 @@ static const char *BLEPLOT_LOG_TAG = BLEPLOT_TAG;
 #define BLEPLOT_RET_ERR_SEND                  (-3)
 #define BLEPLOT_RET_ERR_LINE_TOO_LONG         (-4)
 #define BLEPLOT_RET_ERR_BUFFER                (-5)
+#define BLEPLOT_RET_ERR_INIT                  (-6)
 
 /* ==============================
  * NUS UUIDs (Bluefruit / Nordic)
@@ -602,10 +603,17 @@ int32_t poom_ble_plot_init(const char *device_name)
     ret = nvs_flash_init();
     if ((ret == ESP_ERR_NVS_NO_FREE_PAGES) || (ret == ESP_ERR_NVS_NEW_VERSION_FOUND))
     {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+        ret = nvs_flash_erase();
+        if (ret == ESP_OK)
+        {
+            ret = nvs_flash_init();
+        }
     }
-    ESP_ERROR_CHECK(ret);
+    if (ret != ESP_OK)
+    {
+        BLEPLOT_PRINTF_E("nvs init failed: 0x%x", ret);
+        return BLEPLOT_RET_ERR_INIT;
+    }
 
     ret = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
     if ((ret != ESP_OK) && (ret != ESP_ERR_INVALID_STATE))
@@ -613,15 +621,69 @@ int32_t poom_ble_plot_init(const char *device_name)
         BLEPLOT_PRINTF_W("controller mem release (classic bt) failed: 0x%x", ret);
     }
 
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
-    ESP_ERROR_CHECK(esp_bluedroid_init());
-    ESP_ERROR_CHECK(esp_bluedroid_enable());
+    /* Status-checked bring-up: another app may have left BT partially or
+     * fully up, so skip steps already done instead of aborting. */
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE)
+    {
+        esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        ret = esp_bt_controller_init(&bt_cfg);
+        if (ret != ESP_OK)
+        {
+            BLEPLOT_PRINTF_E("controller init failed: 0x%x", ret);
+            goto init_failed;
+        }
+    }
 
-    ESP_ERROR_CHECK(esp_ble_gatts_register_callback(gatts_dispatcher));
-    ESP_ERROR_CHECK(esp_ble_gap_register_callback(gap_cb));
-    ESP_ERROR_CHECK(esp_ble_gatts_app_register(BLEPLOT_APP_ID));
+    if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED)
+    {
+        ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+        if (ret != ESP_OK)
+        {
+            BLEPLOT_PRINTF_E("controller enable failed: 0x%x", ret);
+            goto init_failed;
+        }
+    }
+
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED)
+    {
+        ret = esp_bluedroid_init();
+        if (ret != ESP_OK)
+        {
+            BLEPLOT_PRINTF_E("bluedroid init failed: 0x%x", ret);
+            goto init_failed;
+        }
+    }
+
+    if (esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED)
+    {
+        ret = esp_bluedroid_enable();
+        if (ret != ESP_OK)
+        {
+            BLEPLOT_PRINTF_E("bluedroid enable failed: 0x%x", ret);
+            goto init_failed;
+        }
+    }
+
+    ret = esp_ble_gatts_register_callback(gatts_dispatcher);
+    if (ret != ESP_OK)
+    {
+        BLEPLOT_PRINTF_E("gatts register callback failed: 0x%x", ret);
+        goto init_failed;
+    }
+
+    ret = esp_ble_gap_register_callback(gap_cb);
+    if (ret != ESP_OK)
+    {
+        BLEPLOT_PRINTF_E("gap register callback failed: 0x%x", ret);
+        goto init_failed;
+    }
+
+    ret = esp_ble_gatts_app_register(BLEPLOT_APP_ID);
+    if (ret != ESP_OK)
+    {
+        BLEPLOT_PRINTF_E("gatts app register failed: 0x%x", ret);
+        goto init_failed;
+    }
 
     ret = esp_ble_gatt_set_local_mtu(BLEPLOT_LOCAL_MTU);
     if (ret != ESP_OK)
@@ -631,6 +693,12 @@ int32_t poom_ble_plot_init(const char *device_name)
 
     s_initialized = true;
     return BLEPLOT_RET_OK;
+
+init_failed:
+    /* Undo whatever was brought up so the next attempt starts clean. */
+    s_initialized = true;
+    poom_ble_plot_stop();
+    return BLEPLOT_RET_ERR_INIT;
 }
 
 /**
@@ -757,11 +825,8 @@ void poom_ble_plot_stop(void)
         }
     }
 
-    ret = esp_bt_controller_mem_release(ESP_BT_MODE_BLE);
-    if ((ret != ESP_OK) && (ret != ESP_ERR_INVALID_STATE))
-    {
-        BLEPLOT_PRINTF_W("controller mem release failed: 0x%x", ret);
-    }
+    /* Do not release BLE controller memory here: that is permanent and
+     * would make every later BLE app fail to init until reboot. */
 
     poom_ble_plot_reset_state_();
     BLEPLOT_PRINTF_I("stopped");

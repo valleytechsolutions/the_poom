@@ -41,9 +41,8 @@ static char (*name_buf)[MENU_TRACKER_NAME_BUF_LEN] = NULL;
 static int s_tracker_count = 0;
 static int selected_index = 0;
 static int s_scroll = 0;
-static bool showing_detail = false;
-static const poom_ble_tracker_profile_t *current_tracker = NULL;
-static int s_detail_index = -1;
+static volatile bool showing_detail = false;
+static volatile int s_detail_index = -1;
 
 static bool s_secrets_ready = false;
 
@@ -53,10 +52,21 @@ static char s_alias_edit_buf[MENU_TRACKER_NAME_BUF_LEN] = {0};
 
 static bool tracker_buttons_subscribed = false;
 static bool s_tracker_menu_active = false;
-static bool s_tracker_exit_requested = false;
-static bool s_tracker_scan_dirty = false;
-static bool s_tracker_input_dirty = false;
+static volatile bool s_tracker_exit_requested = false;
+static volatile bool s_tracker_scan_dirty = false;
+static volatile bool s_tracker_input_dirty = false;
 static TaskHandle_t s_tracker_ui_task = NULL;
+
+/* tracker_list/name_buf/s_tracker_count are written from the BT callback
+ * task: every access goes through this lock (copy in/out, no work inside).
+ * Aliases (NVS) are resolved lazily by the UI task (s_alias_pending). */
+static portMUX_TYPE s_tracker_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_alias_pending[MENU_TRACKER_MAX_ITEMS];
+/* Alias keyboard enter/save requested by the button callback, handled
+ * (NVS load/save + drawing) by tracker_ui_task_. */
+static volatile bool s_req_alias_enter = false;
+static volatile bool s_req_alias_save = false;
+static bool s_tracker_start_failed = false;
 
 static void on_button_tracker(const poom_sbus_msg_t* msg, void* user);
 static void tracker_request_render_from_scan_(void);
@@ -66,7 +76,6 @@ static int tracker_find_index_by_mac_(const uint8_t mac_address[MENU_TRACKER_MAC
 static void tracker_alias_record_id_(char *out_id, size_t out_id_len, const poom_ble_tracker_profile_t *tracker);
 static bool tracker_alias_load_(const poom_ble_tracker_profile_t *tracker, char *out_alias, size_t out_alias_len);
 static void tracker_alias_save_(const poom_ble_tracker_profile_t *tracker, const char *alias);
-static void tracker_enter_alias_edit_(const poom_ble_tracker_profile_t *t);
 static bool tracker_alloc_buffers_(void);
 static void tracker_free_buffers_(void);
 static void tracker_draw_start_error_(const char* line1, const char* line2);
@@ -80,18 +89,21 @@ static bool tracker_alloc_buffers_(void)
 {
     tracker_free_buffers_();
 
-    tracker_list = calloc(MENU_TRACKER_MAX_ITEMS, sizeof(*tracker_list));
-    if (tracker_list == NULL)
+    poom_ble_tracker_profile_t *list = calloc(MENU_TRACKER_MAX_ITEMS, sizeof(*list));
+    char (*names)[MENU_TRACKER_NAME_BUF_LEN] = calloc(MENU_TRACKER_MAX_ITEMS, sizeof(*names));
+    if ((list == NULL) || (names == NULL))
     {
+        free(list);
+        free(names);
         return false;
     }
 
-    name_buf = calloc(MENU_TRACKER_MAX_ITEMS, sizeof(*name_buf));
-    if (name_buf == NULL)
-    {
-        tracker_free_buffers_();
-        return false;
-    }
+    portENTER_CRITICAL(&s_tracker_mux);
+    tracker_list = list;
+    name_buf = names;
+    s_tracker_count = 0;
+    memset(s_alias_pending, 0, sizeof(s_alias_pending));
+    portEXIT_CRITICAL(&s_tracker_mux);
 
     return true;
 }
@@ -103,11 +115,19 @@ static bool tracker_alloc_buffers_(void)
  */
 static void tracker_free_buffers_(void)
 {
-    free(name_buf);
-    name_buf = NULL;
+    char (*names)[MENU_TRACKER_NAME_BUF_LEN];
+    poom_ble_tracker_profile_t *list;
 
-    free(tracker_list);
+    portENTER_CRITICAL(&s_tracker_mux);
+    names = name_buf;
+    list = tracker_list;
+    name_buf = NULL;
     tracker_list = NULL;
+    s_tracker_count = 0;
+    portEXIT_CRITICAL(&s_tracker_mux);
+
+    free(names);
+    free(list);
 }
 
 /**
@@ -148,13 +168,20 @@ static void tracker_exit_(void)
     s_tracker_scan_dirty = false;
     s_tracker_input_dirty = false;
     s_editing_alias = false;
+    s_req_alias_enter = false;
+    s_req_alias_save = false;
     s_secrets_ready = false;
     showing_detail = false;
-    current_tracker = NULL;
     s_detail_index = -1;
 
-    poom_ble_tracker_stop();
+    if (tracker_buttons_subscribed)
+    {
+        (void)poom_sbus_unsubscribe_cb("input/button", on_button_tracker, "menu_tracker");
+        tracker_buttons_subscribed = false;
+    }
+
     poom_ble_tracker_register_scan_callback(NULL);
+    poom_ble_tracker_stop();
     tracker_free_buffers_();
 
     if (s_tracker_ui_task != NULL)
@@ -169,12 +196,6 @@ static void tracker_exit_(void)
         {
             s_tracker_ui_task = NULL;
         }
-    }
-
-    if (tracker_buttons_subscribed)
-    {
-        (void)poom_sbus_unsubscribe_cb("input/button", on_button_tracker, "menu_tracker");
-        tracker_buttons_subscribed = false;
     }
 
     const uint8_t token = 1;
@@ -208,6 +229,12 @@ static void tracker_request_render_from_input_(void)
  */
 static void tracker_draw_waiting_(void)
 {
+    if (s_tracker_start_failed)
+    {
+        tracker_draw_start_error_("BLE start", "failed (B:exit)");
+        return;
+    }
+
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
 
@@ -232,13 +259,19 @@ static void tracker_draw_waiting_(void)
  */
 static void tracker_render_list_(void)
 {
+    int count;
+
+    portENTER_CRITICAL(&s_tracker_mux);
+    count = s_tracker_count;
+    portEXIT_CRITICAL(&s_tracker_mux);
+
+    if (selected_index > (count - 1))
+    {
+        selected_index = (count - 1);
+    }
     if (selected_index < 0)
     {
         selected_index = 0;
-    }
-    if (selected_index > (s_tracker_count - 1))
-    {
-        selected_index = (s_tracker_count - 1);
     }
 
     if (selected_index < s_scroll)
@@ -250,7 +283,7 @@ static void tracker_render_list_(void)
         s_scroll = selected_index - VISIBLE_ROWS + 1;
     }
 
-    int max_scroll = s_tracker_count - VISIBLE_ROWS;
+    int max_scroll = count - VISIBLE_ROWS;
     if (max_scroll < 0)
     {
         max_scroll = 0;
@@ -279,21 +312,31 @@ static void tracker_render_list_(void)
     for (int row = 0; row < VISIBLE_ROWS; row++)
     {
         const int idx = s_scroll + row;
-        if (idx >= s_tracker_count)
+        if (idx >= count)
         {
             break;
         }
 
         const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
 
+        char name_copy[MENU_TRACKER_NAME_BUF_LEN] = {0};
+        int rssi = 0;
+        portENTER_CRITICAL(&s_tracker_mux);
+        if ((name_buf != NULL) && (tracker_list != NULL) && (idx < s_tracker_count))
+        {
+            memcpy(name_copy, name_buf[idx], sizeof(name_copy) - 1U);
+            rssi = tracker_list[idx].rssi;
+        }
+        portEXIT_CRITICAL(&s_tracker_mux);
+
         char name_line[16];
-        (void)snprintf(name_line, sizeof(name_line), "%.14s", name_buf[idx]);
+        (void)snprintf(name_line, sizeof(name_line), "%.14s", name_copy);
 
         poom_arduboy_set_cursor(2, y);
         (void)poom_arduboy_print(name_line);
 
         char rssi_small[10];
-        (void)snprintf(rssi_small, sizeof(rssi_small), "%ddBm", tracker_list[idx].rssi);
+        (void)snprintf(rssi_small, sizeof(rssi_small), "%ddBm", rssi);
         poom_arduboy_set_cursor(83, y);
         (void)poom_arduboy_print(rssi_small);
 
@@ -322,7 +365,7 @@ static void tracker_render_list_(void)
  * @param[in] t Parameter passed to the helper.
  * @return void
  */
-static void tracker_render_detail_(const poom_ble_tracker_profile_t* t)
+static void tracker_render_detail_(const poom_ble_tracker_profile_t* t, const char *display_name, int count)
 {
     if ((t == NULL) || (!t->is_tracker))
     {
@@ -336,9 +379,8 @@ static void tracker_render_detail_(const poom_ble_tracker_profile_t* t)
     char line3[22];
     char line4[22];
 
-    int idx = (s_detail_index >= 0) ? s_detail_index : tracker_find_index_by_mac_(t->mac_address);
     const char* name =
-        ((idx >= 0) && (idx < s_tracker_count) && (name_buf[idx][0] != '\0')) ? name_buf[idx] :
+        ((display_name != NULL) && (display_name[0] != '\0')) ? display_name :
         ((t->name && t->name[0]) ? t->name : "Unknown");
     const char* vendor = (t->vendor && t->vendor[0]) ? t->vendor : "Tracker";
 
@@ -363,7 +405,7 @@ static void tracker_render_detail_(const poom_ble_tracker_profile_t* t)
     (void)poom_arduboy_print(F("DETAIL"));
 
     char idx_buf[24];
-    (void)snprintf(idx_buf, sizeof(idx_buf), "%d/%d", selected_index + 1, s_tracker_count);
+    (void)snprintf(idx_buf, sizeof(idx_buf), "%d/%d", selected_index + 1, count);
     poom_arduboy_set_cursor(92, 2);
     (void)poom_arduboy_print(idx_buf);
 
@@ -553,27 +595,6 @@ static void tracker_alias_save_(const poom_ble_tracker_profile_t *tracker, const
 }
 
 /**
- * @brief Internal helper for `tracker_enter_alias_edit`.
- *
- * @param[in] t Parameter passed to the helper.
- * @return void
- */
-static void tracker_enter_alias_edit_(const poom_ble_tracker_profile_t *t)
-{
-    if ((t == NULL) || (!t->is_tracker))
-    {
-        return;
-    }
-
-    (void)memset(s_alias_edit_buf, 0, sizeof(s_alias_edit_buf));
-    (void)tracker_alias_load_(t, s_alias_edit_buf, sizeof(s_alias_edit_buf));
-
-    poom_ui_keyboard_init(&s_alias_keyboard, s_alias_edit_buf, sizeof(s_alias_edit_buf), (t->name && t->name[0]) ? t->name : "Tracker");
-    s_editing_alias = true;
-    poom_ui_keyboard_draw(&s_alias_keyboard);
-}
-
-/**
  * @brief Internal helper for `tracker_find_index_by_mac`.
  *
  * @param[in] mac_address Parameter passed to the helper.
@@ -593,32 +614,178 @@ static int tracker_find_index_by_mac_(const uint8_t mac_address[MENU_TRACKER_MAC
 }
 
 /**
- * @brief Internal helper for `tracker_update_item_strings`.
- *
- * @param[in] index Parameter passed to the helper.
- * @return void
+ * @brief Copies a display name into a name slot (no formatting; may run
+ *        with the tracker lock held).
  */
-static void tracker_update_item_strings_(int index)
+static void tracker_set_name_locked_(int index, const char *name)
 {
-    char alias[MENU_TRACKER_NAME_BUF_LEN] = {0};
+    const char *src = ((name != NULL) && (name[0] != '\0')) ? name : "(unknown)";
+    size_t n = strnlen(src, MENU_TRACKER_NAME_BUF_LEN - 1U);
 
-    if ((tracker_list == NULL) || (name_buf == NULL) || (index < 0) || (index >= s_tracker_count))
+    memcpy(name_buf[index], src, n);
+    name_buf[index][n] = '\0';
+}
+
+/**
+ * @brief Takes a copy of one tracker record and its display name.
+ *
+ * @return true when the index is valid.
+ */
+static bool tracker_snapshot_(int index,
+                              poom_ble_tracker_profile_t *out_record,
+                              char *out_name,
+                              size_t out_name_len,
+                              int *out_count)
+{
+    bool ok = false;
+
+    portENTER_CRITICAL(&s_tracker_mux);
+    if (out_count != NULL)
+    {
+        *out_count = s_tracker_count;
+    }
+    if ((tracker_list != NULL) && (name_buf != NULL) && (index >= 0) && (index < s_tracker_count))
+    {
+        *out_record = tracker_list[index];
+        if ((out_name != NULL) && (out_name_len > 0U))
+        {
+            size_t n = strnlen(name_buf[index], out_name_len - 1U);
+            memcpy(out_name, name_buf[index], n);
+            out_name[n] = '\0';
+        }
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_tracker_mux);
+
+    return ok;
+}
+
+/**
+ * @brief Loads stored aliases (NVS) for newly seen trackers. UI task only.
+ *
+ * @return true when a name changed.
+ */
+static bool tracker_resolve_aliases_(void)
+{
+    bool changed = false;
+
+    for (int i = 0; i < MENU_TRACKER_MAX_ITEMS; i++)
+    {
+        poom_ble_tracker_profile_t rec;
+        bool pending = false;
+
+        portENTER_CRITICAL(&s_tracker_mux);
+        if ((tracker_list != NULL) && (i < s_tracker_count) && s_alias_pending[i])
+        {
+            s_alias_pending[i] = false;
+            rec = tracker_list[i];
+            pending = true;
+        }
+        portEXIT_CRITICAL(&s_tracker_mux);
+
+        if (!pending)
+        {
+            continue;
+        }
+
+        char alias[MENU_TRACKER_NAME_BUF_LEN] = {0};
+        if (!tracker_alias_load_(&rec, alias, sizeof(alias)))
+        {
+            continue;
+        }
+
+        portENTER_CRITICAL(&s_tracker_mux);
+        if ((name_buf != NULL) && (tracker_list != NULL) && (i < s_tracker_count) &&
+            (memcmp(tracker_list[i].mac_address, rec.mac_address, MENU_TRACKER_MAC_LEN) == 0))
+        {
+            tracker_set_name_locked_(i, alias);
+            changed = true;
+        }
+        portEXIT_CRITICAL(&s_tracker_mux);
+    }
+
+    return changed;
+}
+
+/**
+ * @brief Opens the alias keyboard for the tracker in the detail view.
+ *        UI task only (NVS load + drawing).
+ */
+static void tracker_enter_alias_edit_(void)
+{
+    poom_ble_tracker_profile_t rec;
+
+    if (!showing_detail || !tracker_snapshot_(s_detail_index, &rec, NULL, 0U, NULL) || !rec.is_tracker)
     {
         return;
     }
 
-    const poom_ble_tracker_profile_t* tracker = &tracker_list[index];
+    (void)memset(s_alias_edit_buf, 0, sizeof(s_alias_edit_buf));
+    (void)tracker_alias_load_(&rec, s_alias_edit_buf, sizeof(s_alias_edit_buf));
 
-    if (tracker_alias_load_(tracker, alias, sizeof(alias)))
+    poom_ui_keyboard_init(&s_alias_keyboard, s_alias_edit_buf, sizeof(s_alias_edit_buf),
+                          (rec.name && rec.name[0]) ? rec.name : "Tracker");
+    s_editing_alias = true;
+}
+
+/**
+ * @brief Saves the edited alias and updates the list name. UI task only.
+ */
+static void tracker_save_alias_edit_(void)
+{
+    poom_ble_tracker_profile_t rec;
+    const int idx = s_detail_index;
+
+    if (!tracker_snapshot_(idx, &rec, NULL, 0U, NULL))
     {
-        (void)snprintf(name_buf[index], sizeof(name_buf[index]), "%.23s", alias);
         return;
     }
 
-    (void)snprintf(name_buf[index],
-                   sizeof(name_buf[index]),
-                   "%.23s",
-                   (tracker->name && tracker->name[0]) ? tracker->name : "(unknown)");
+    tracker_alias_save_(&rec, s_alias_edit_buf);
+
+    portENTER_CRITICAL(&s_tracker_mux);
+    if ((name_buf != NULL) && (tracker_list != NULL) && (idx >= 0) && (idx < s_tracker_count) &&
+        (memcmp(tracker_list[idx].mac_address, rec.mac_address, MENU_TRACKER_MAC_LEN) == 0))
+    {
+        tracker_set_name_locked_(idx, (s_alias_edit_buf[0] != '\0') ? s_alias_edit_buf : rec.name);
+    }
+    portEXIT_CRITICAL(&s_tracker_mux);
+}
+
+/**
+ * @brief Draws whichever screen is current. UI task only.
+ */
+static void tracker_render_current_(void)
+{
+    int count = 0;
+
+    if (s_editing_alias)
+    {
+        poom_ui_keyboard_draw(&s_alias_keyboard);
+        return;
+    }
+
+    if (showing_detail && (s_detail_index >= 0))
+    {
+        poom_ble_tracker_profile_t rec;
+        char name[MENU_TRACKER_NAME_BUF_LEN] = {0};
+        const bool ok = tracker_snapshot_(s_detail_index, &rec, name, sizeof(name), &count);
+        tracker_render_detail_(ok ? &rec : NULL, name, count);
+        return;
+    }
+
+    portENTER_CRITICAL(&s_tracker_mux);
+    count = s_tracker_count;
+    portEXIT_CRITICAL(&s_tracker_mux);
+
+    if (count > 0)
+    {
+        tracker_render_list_();
+    }
+    else
+    {
+        tracker_draw_waiting_();
+    }
 }
 
 /**
@@ -641,27 +808,29 @@ static void tracker_ui_task_(void* arg)
             break;
         }
 
+        if (s_req_alias_save)
+        {
+            s_req_alias_save = false;
+            tracker_save_alias_edit_();
+            s_tracker_input_dirty = true;
+        }
+
+        if (s_req_alias_enter)
+        {
+            s_req_alias_enter = false;
+            tracker_enter_alias_edit_();
+            s_tracker_input_dirty = true;
+        }
+
+        if (tracker_resolve_aliases_())
+        {
+            s_tracker_scan_dirty = true;
+        }
+
         if (s_tracker_input_dirty)
         {
             s_tracker_input_dirty = false;
-
-            if (s_editing_alias)
-            {
-                poom_ui_keyboard_draw(&s_alias_keyboard);
-            }
-            else if (showing_detail && (current_tracker != NULL))
-            {
-                tracker_render_detail_(current_tracker);
-            }
-            else if (s_tracker_count > 0)
-            {
-                tracker_render_list_();
-            }
-            else
-            {
-                tracker_draw_waiting_();
-            }
-
+            tracker_render_current_();
             last_scan_render_tick = xTaskGetTickCount();
         }
         else if (s_tracker_scan_dirty &&
@@ -669,24 +838,7 @@ static void tracker_ui_task_(void* arg)
                   ((xTaskGetTickCount() - last_scan_render_tick) >= pdMS_TO_TICKS(MENU_TRACKER_SCAN_REFRESH_MS))))
         {
             s_tracker_scan_dirty = false;
-
-            if (s_editing_alias)
-            {
-                poom_ui_keyboard_draw(&s_alias_keyboard);
-            }
-            else if (showing_detail && (current_tracker != NULL))
-            {
-                tracker_render_detail_(current_tracker);
-            }
-            else if (s_tracker_count > 0)
-            {
-                tracker_render_list_();
-            }
-            else
-            {
-                tracker_draw_waiting_();
-            }
-
+            tracker_render_current_();
             last_scan_render_tick = xTaskGetTickCount();
         }
 
@@ -737,36 +889,34 @@ static void on_button_tracker(const poom_sbus_msg_t* msg, void* user)
             poom_ui_keyboard_action_t action = poom_ui_keyboard_handle_button(&s_alias_keyboard, ev.button);
             if (action == POOM_UI_KEYBOARD_ACTION_ACCEPT)
             {
-                if ((current_tracker != NULL) && (s_detail_index >= 0) && (s_detail_index < s_tracker_count))
-                {
-                    tracker_alias_save_(current_tracker, s_alias_edit_buf);
-                    tracker_update_item_strings_(s_detail_index);
-                }
-
+                /* NVS save + redraw happen in tracker_ui_task_. */
                 s_editing_alias = false;
-                tracker_request_render_from_input_();
-                return;
+                s_req_alias_save = true;
             }
 
-            poom_ui_keyboard_draw(&s_alias_keyboard);
+            tracker_request_render_from_input_();
             return;
         }
 
         if (ev.button == BUTTON_B)
         {
             showing_detail = false;
-            current_tracker = NULL;
             s_detail_index = -1;
             tracker_request_render_from_input_();
         }
-        else if (ev.button == BUTTON_A)
+        else if ((ev.button == BUTTON_A) && !s_req_alias_save)
         {
-            tracker_enter_alias_edit_(current_tracker);
+            s_req_alias_enter = true;
         }
         return;
     }
 
-    if (s_tracker_count == 0)
+    int count;
+    portENTER_CRITICAL(&s_tracker_mux);
+    count = s_tracker_count;
+    portEXIT_CRITICAL(&s_tracker_mux);
+
+    if (count == 0)
     {
         if (ev.button == BUTTON_B)
         {
@@ -784,13 +934,12 @@ static void on_button_tracker(const poom_sbus_msg_t* msg, void* user)
     {
         selected_index--;
     }
-    else if ((ev.button == BUTTON_DOWN) && (selected_index < (s_tracker_count - 1)))
+    else if ((ev.button == BUTTON_DOWN) && (selected_index < (count - 1)))
     {
         selected_index++;
     }
     else if (ev.button == BUTTON_A)
     {
-        current_tracker = &tracker_list[selected_index];
         s_detail_index = selected_index;
         showing_detail = true;
         tracker_request_render_from_input_();
@@ -808,48 +957,40 @@ static void on_button_tracker(const poom_sbus_msg_t* msg, void* user)
  */
 static void module_handle_trackers(poom_ble_tracker_profile_t record)
 {
-    if (!record.is_tracker || (tracker_list == NULL) || (name_buf == NULL))
+    /* Runs on the BT callback task: copy the record under the lock only.
+     * No NVS (aliases are resolved by the UI task) and no drawing. */
+    bool updated = false;
+
+    if (!record.is_tracker)
     {
         return;
     }
 
-    int index = tracker_find_index_by_mac_(record.mac_address);
-    if (index < 0)
+    portENTER_CRITICAL(&s_tracker_mux);
+    if ((tracker_list != NULL) && (name_buf != NULL))
     {
-        if (s_tracker_count >= MENU_TRACKER_MAX_ITEMS)
+        int index = tracker_find_index_by_mac_(record.mac_address);
+        if (index >= 0)
         {
-            return;
+            tracker_list[index] = record;
+            updated = true;
         }
-
-        index = s_tracker_count;
-        tracker_list[index] = record;
-        s_tracker_count++;
-
-        tracker_update_item_strings_(index);
-    }
-    else
-    {
-        tracker_list[index] = record;
-    }
-
-    if (selected_index >= s_tracker_count)
-    {
-        selected_index = s_tracker_count - 1;
-    }
-
-    if (showing_detail)
-    {
-        if ((current_tracker != NULL) &&
-            (memcmp(current_tracker->mac_address, record.mac_address, MENU_TRACKER_MAC_LEN) == 0))
+        else if (s_tracker_count < MENU_TRACKER_MAX_ITEMS)
         {
-            current_tracker = &tracker_list[index];
-            s_detail_index = index;
-            tracker_request_render_from_scan_();
+            index = s_tracker_count;
+            tracker_list[index] = record;
+            tracker_set_name_locked_(index, record.name);
+            s_alias_pending[index] = true;
+            s_tracker_count++;
+            updated = true;
         }
-        return;
     }
+    portEXIT_CRITICAL(&s_tracker_mux);
 
-    tracker_request_render_from_scan_();
+    if (updated)
+    {
+        tracker_request_render_from_scan_();
+    }
 }
 
 void app_tracker_menu(void)
@@ -858,9 +999,11 @@ void app_tracker_menu(void)
     selected_index = 0;
     s_scroll = 0;
     showing_detail = false;
-    current_tracker = NULL;
     s_detail_index = -1;
     s_editing_alias = false;
+    s_req_alias_enter = false;
+    s_req_alias_save = false;
+    s_tracker_start_failed = false;
 
     s_tracker_menu_active = true;
     s_tracker_exit_requested = false;
@@ -892,7 +1035,8 @@ void app_tracker_menu(void)
 
     if (!poom_ble_tracker_is_active())
     {
-        poom_ble_tracker_start();
+        /* M19: surface a BLE start failure instead of "Scanning..." forever. */
+        s_tracker_start_failed = (poom_ble_tracker_start() != ESP_OK);
     }
 
     if (s_tracker_ui_task == NULL)

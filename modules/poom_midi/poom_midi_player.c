@@ -43,7 +43,9 @@ typedef struct
 } poom_midi_player_state_t;
 
 static poom_midi_player_state_t s_player;
-static TaskHandle_t s_player_task = NULL;
+#define PLAYER_TASK_EXIT_TIMEOUT_MS (500U)
+
+static TaskHandle_t volatile s_player_task = NULL;
 static volatile bool s_player_task_stop = false;
 
 static uint32_t now_ms_(void);
@@ -64,8 +66,13 @@ static void poom_midi_player_task_(void *arg)
         {
             uint32_t t = now_ms_();
             poom_midi_player_update(t);
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
         }
-        vTaskDelay(pdMS_TO_TICKS(5));
+        else
+        {
+            /* Idle: block until play/resume/deinit notifies us. */
+            (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        }
     }
 
     s_player_task = NULL;
@@ -84,7 +91,23 @@ static void ensure_task_running_(void)
         return;
     }
     s_player_task_stop = false;
-    (void)xTaskCreate(poom_midi_player_task_, "poom_midi_player", 3072, NULL, 3, &s_player_task);
+    TaskHandle_t task = NULL;
+    if (xTaskCreate(poom_midi_player_task_, "poom_midi_player", 3072, NULL, 3, &task) == pdPASS)
+    {
+        s_player_task = task;
+    }
+}
+
+/**
+ * @brief Wakes the player task so it re-evaluates its state.
+ */
+static void wake_task_(void)
+{
+    TaskHandle_t task = s_player_task;
+    if (task != NULL)
+    {
+        xTaskNotifyGive(task);
+    }
 }
 
 /**
@@ -479,6 +502,7 @@ void poom_midi_player_play(void)
     s_player.last_update_ms = s_player.start_ms;
     s_player.step_index = 0U;
     start_step_(s_player.start_ms);
+    wake_task_();
 }
 
 void poom_midi_player_stop(void)
@@ -518,6 +542,32 @@ void poom_midi_player_resume(void)
     s_player.paused = false;
     s_player.playing = true;
     s_player.last_update_ms = now_ms_();
+    wake_task_();
+}
+
+void poom_midi_player_deinit(void)
+{
+    poom_midi_player_stop();
+
+    TaskHandle_t task = s_player_task;
+    if ((task == NULL) || (task == xTaskGetCurrentTaskHandle()))
+    {
+        return;
+    }
+
+    s_player_task_stop = true;
+    xTaskNotifyGive(task);
+
+    const TickType_t start = xTaskGetTickCount();
+    while (s_player_task != NULL)
+    {
+        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(PLAYER_TASK_EXIT_TIMEOUT_MS))
+        {
+            printf("[W] [poom_midi_player] timeout waiting for player task exit\n");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
 }
 
 void poom_midi_player_set_loop(bool loop)

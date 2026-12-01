@@ -38,6 +38,10 @@ static bool s_menu_sniffer_device_active = false;
 static bool s_menu_sniffer_device_running = false;
 static bool s_menu_sniffer_device_buttons_subscribed = false;
 static bool s_menu_sniffer_device_exit_requested = false;
+/* A-button toggles start/stop, but the sniffer's start runs STA connect + NTP
+ * (seconds): it must not run in the sbus callback, so the callback only
+ * requests and the menu task performs it. */
+static volatile bool s_menu_sniffer_device_toggle_requested = false;
 static TaskHandle_t s_menu_sniffer_device_task = NULL;
 static char s_menu_sniffer_device_sbus_user[] = "menu_sniffer_device";
 static char s_menu_sniffer_device_status[22] = "Press A to run";
@@ -146,6 +150,12 @@ static void menu_sniffer_device_task_(void *task_arg)
             break;
         }
 
+        if(s_menu_sniffer_device_toggle_requested)
+        {
+            s_menu_sniffer_device_toggle_requested = false;
+            menu_sniffer_device_toggle_();
+        }
+
         if(poom_sniffer_device_get_running(&s_menu_sniffer_device_running) != ESP_OK)
         {
             s_menu_sniffer_device_running = false;
@@ -231,8 +241,9 @@ static void menu_sniffer_device_button_cb_(const poom_sbus_msg_t *msg, void *use
 
     if(button_msg.button == BUTTON_A)
     {
-        menu_sniffer_device_toggle_();
-        (void)menu_sniffer_device_draw_(s_menu_sniffer_device_running, s_menu_sniffer_device_status);
+        /* The toggle (start = STA connect + NTP) and its redraw run in the menu
+         * task, not here in the sbus callback. */
+        s_menu_sniffer_device_toggle_requested = true;
     }
 }
 
@@ -245,6 +256,7 @@ void menu_sniffer_device_show(void)
     }
 
     s_menu_sniffer_device_exit_requested = false;
+    s_menu_sniffer_device_toggle_requested = false;
     if(s_menu_sniffer_device_running)
     {
         s_menu_sniffer_device_status[0] = '\0';
@@ -273,12 +285,22 @@ void menu_sniffer_device_show(void)
 
     if(s_menu_sniffer_device_task == NULL)
     {
-        (void)xTaskCreate(menu_sniffer_device_task_,
-                          "menu_sniffer_dev",
-                          MENU_SNIFFER_DEVICE_STACK,
-                          NULL,
-                          MENU_SNIFFER_DEVICE_PRIO,
-                          &s_menu_sniffer_device_task);
+        if(xTaskCreate(menu_sniffer_device_task_,
+                       "menu_sniffer_dev",
+                       MENU_SNIFFER_DEVICE_STACK,
+                       NULL,
+                       MENU_SNIFFER_DEVICE_PRIO,
+                       &s_menu_sniffer_device_task) != pdPASS)
+        {
+            s_menu_sniffer_device_task = NULL;
+            s_menu_sniffer_device_active = false;
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_sniffer_device_button_cb_, s_menu_sniffer_device_sbus_user);
+            s_menu_sniffer_device_buttons_subscribed = false;
+            (void)menu_sniffer_device_draw_(false, "Task create fail");
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+            return;
+        }
     }
 
     (void)menu_sniffer_device_draw_(s_menu_sniffer_device_running, s_menu_sniffer_device_status);

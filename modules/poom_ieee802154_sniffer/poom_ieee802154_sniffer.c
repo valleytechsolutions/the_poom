@@ -10,6 +10,7 @@
 #include "sdkconfig.h"
 
 #include "esp_ieee802154.h"
+#include "esp_log.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -23,6 +24,9 @@
 #define POOM_IEEE802154_SNIFFER_QUEUE_LEN (32U)
 #define POOM_IEEE802154_SNIFFER_TASK_STACK (3584U)
 #define POOM_IEEE802154_SNIFFER_TASK_PRIO (6U)
+#define POOM_IEEE802154_SNIFFER_STOP_WAIT_MS (500U)
+
+static const char *TAG = "poom_154_sniffer";
 
 typedef struct
 {
@@ -37,6 +41,9 @@ typedef struct
 static QueueHandle_t s_ieee802154_sniffer_q = NULL;
 static TaskHandle_t s_ieee802154_sniffer_task = NULL;
 static volatile bool s_ieee802154_sniffer_active = false;
+/* Task run flag: the RT task exits by itself when cleared (never force-deleted,
+ * it may hold the stdout lock while forwarding to UART). */
+static volatile bool s_ieee802154_sniffer_run = false;
 static bool s_ieee802154_sniffer_uart_forward_enabled = false;
 static uint8_t s_ieee802154_sniffer_channel = 0U;
 static int8_t s_ieee802154_sniffer_recent_rssi = -127;
@@ -55,7 +62,7 @@ static void poom_ieee802154_sniffer_task_(void *arg)
 {
     (void)arg;
 
-    while (s_ieee802154_sniffer_active)
+    while (s_ieee802154_sniffer_run)
     {
         poom_ieee802154_sniffer_item_t item = {0};
 
@@ -74,7 +81,7 @@ static void poom_ieee802154_sniffer_task_(void *arg)
         s_ieee802154_sniffer_recent_lqi = item.lqi;
         s_ieee802154_sniffer_packet_count++;
 
-        if (s_ieee802154_sniffer_uart_forward_enabled)
+        if (s_ieee802154_sniffer_uart_forward_enabled && s_ieee802154_sniffer_run)
         {
             poom_uart_sniffer_send_packet_ieee802154(
                 poom_uart_sniffer_packet_type_zigbee,
@@ -216,6 +223,7 @@ esp_err_t poom_ieee802154_sniffer_start(uint8_t channel)
     }
     (void)esp_ieee802154_set_extended_address(eui64_rev);
 
+    s_ieee802154_sniffer_run = true;
     if (s_ieee802154_sniffer_task == NULL)
     {
         if (xTaskCreate(
@@ -249,25 +257,39 @@ esp_err_t poom_ieee802154_sniffer_start(uint8_t channel)
 
 esp_err_t poom_ieee802154_sniffer_stop(void)
 {
+    bool task_exited = true;
+
     s_ieee802154_sniffer_active = false;
+    s_ieee802154_sniffer_run = false;
     s_ieee802154_sniffer_uart_forward_enabled = false;
     s_ieee802154_sniffer_channel = 0U;
 
     poom_scanner_core_ieee802154_unregister_isr_consumer(
         poom_ieee802154_sniffer_isr_consumer_);
 
+    /* Cooperative stop: the task notices the cleared run flag within its
+     * 100 ms receive timeout and deletes itself. */
+    if ((s_ieee802154_sniffer_task != NULL) &&
+        (s_ieee802154_sniffer_task != xTaskGetCurrentTaskHandle()))
+    {
+        const TickType_t start = xTaskGetTickCount();
+        while ((s_ieee802154_sniffer_task != NULL) &&
+               ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(POOM_IEEE802154_SNIFFER_STOP_WAIT_MS)))
+        {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (s_ieee802154_sniffer_task != NULL)
+        {
+            ESP_LOGW(TAG, "RT task did not exit in time; keeping its queue");
+            task_exited = false;
+        }
+    }
+
     (void)esp_ieee802154_set_rx_when_idle(false);
     (void)esp_ieee802154_set_promiscuous(false);
     (void)esp_ieee802154_disable();
 
-    if (s_ieee802154_sniffer_task != NULL)
-    {
-        TaskHandle_t task = s_ieee802154_sniffer_task;
-        s_ieee802154_sniffer_task = NULL;
-        vTaskDelete(task);
-    }
-
-    if (s_ieee802154_sniffer_q != NULL)
+    if (task_exited && (s_ieee802154_sniffer_q != NULL))
     {
         vQueueDelete(s_ieee802154_sniffer_q);
         s_ieee802154_sniffer_q = NULL;

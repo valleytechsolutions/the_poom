@@ -21,7 +21,7 @@
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
 #define MENU_DRONE_EMUL_REFRESH_MS (250U)
-#define MENU_DRONE_EMUL_STACK (3072U)
+#define MENU_DRONE_EMUL_STACK (4096U)
 #define MENU_DRONE_EMUL_PRIO (4U)
 
 #define HEADER_H (11)
@@ -59,6 +59,10 @@ static bool s_menu_active = false;
 static bool s_buttons_subscribed = false;
 static bool s_exit_requested = false;
 static bool s_action_requested = false;
+/* L/R actions (start/stop, BLE toggle, NVS saves) run in menu_task_, not in
+ * the sbus callback. 0 = none. */
+static volatile int8_t s_lr_request = 0;
+static volatile uint8_t s_lr_request_item = 0;
 static bool s_input_dirty = false;
 static TaskHandle_t s_menu_task = NULL;
 static char s_sbus_user[] = "menu_poom_drone_emul";
@@ -86,9 +90,10 @@ static void menu_exit_(void);
 static void menu_request_render_from_input_(void)
 {
     s_input_dirty = true;
-    if (s_menu_task != NULL)
+    TaskHandle_t task = s_menu_task;
+    if (task != NULL)
     {
-        (void)xTaskNotifyGive(s_menu_task);
+        (void)xTaskNotifyGive(task);
     }
 }
 
@@ -182,14 +187,14 @@ static void menu_draw_(bool running, const char *status_text)
  * @param[in] delta Parameter passed to the helper.
  * @return void
  */
-static void menu_apply_lr_(int delta)
+static void menu_apply_lr_(uint8_t item, int delta)
 {
     if (delta == 0)
     {
         return;
     }
 
-    if (s_selected == MENU_ITEM_STATE)
+    if (item == MENU_ITEM_STATE)
     {
         if (poom_drone_emul_is_running())
         {
@@ -211,7 +216,7 @@ static void menu_apply_lr_(int delta)
         return;
     }
 
-    if (s_selected == MENU_ITEM_QTY)
+    if (item == MENU_ITEM_QTY)
     {
         uint8_t count = 0;
         (void)poom_drone_emul_get_count(&count);
@@ -229,7 +234,7 @@ static void menu_apply_lr_(int delta)
         return;
     }
 
-    if (s_selected == MENU_ITEM_BLE)
+    if (item == MENU_ITEM_BLE)
     {
         bool ble = false;
         (void)poom_drone_emul_get_ble_enabled(&ble);
@@ -305,6 +310,14 @@ static void menu_task_(void *arg)
             break;
         }
 
+        const int8_t lr = s_lr_request;
+        if (lr != 0)
+        {
+            s_lr_request = 0;
+            menu_apply_lr_(s_lr_request_item, lr);
+            s_input_dirty = true;
+        }
+
         if (s_action_requested)
         {
             s_action_requested = false;
@@ -373,15 +386,10 @@ static void menu_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         menu_request_render_from_input_();
         return;
     }
-    if (ev.button == BTN_LEFT)
+    if ((ev.button == BTN_LEFT) || (ev.button == BTN_RIGHT))
     {
-        menu_apply_lr_(-1);
-        menu_request_render_from_input_();
-        return;
-    }
-    if (ev.button == BTN_RIGHT)
-    {
-        menu_apply_lr_(+1);
+        s_lr_request_item = s_selected;
+        s_lr_request = (ev.button == BTN_LEFT) ? -1 : 1;
         menu_request_render_from_input_();
         return;
     }
@@ -392,6 +400,7 @@ void menu_poom_drone_emul_show(void)
     s_menu_active = true;
     s_exit_requested = false;
     s_action_requested = false;
+    s_lr_request = 0;
     s_input_dirty = false;
     s_selected = MENU_ITEM_STATE;
     (void)snprintf(s_status, sizeof(s_status), poom_drone_emul_is_running() ? "Running" : "UD:SEL LR:SET");
@@ -415,6 +424,10 @@ void menu_poom_drone_emul_show(void)
 
     if (s_menu_task == NULL)
     {
-        (void)xTaskCreate(menu_task_, "menu_drone_emul", MENU_DRONE_EMUL_STACK, NULL, MENU_DRONE_EMUL_PRIO, &s_menu_task);
+        if (xTaskCreate(menu_task_, "menu_drone_emul", MENU_DRONE_EMUL_STACK, NULL, MENU_DRONE_EMUL_PRIO, &s_menu_task) != pdPASS)
+        {
+            s_menu_task = NULL;
+            menu_exit_();
+        }
     }
 }

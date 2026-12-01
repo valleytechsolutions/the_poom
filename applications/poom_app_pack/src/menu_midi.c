@@ -7,6 +7,11 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "poom_motion_midi.h"
+#include "poom_midi_ble_out.h"
+
+/* poom_midi_player.h pulls poom_midi_harmony.h, whose poom_midi_scale_t
+ * clashes with poom_motion_midi.h, so declare the one function used here. */
+void poom_midi_player_deinit(void);
 #include "poom_sbus.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -260,6 +265,9 @@ static void exit_(void)
         s_status_subscribed = false;
     }
     poom_motion_midi_stop();
+    /* Release the harmony player task / BLE MIDI out if they were used. */
+    poom_midi_player_deinit();
+    poom_midi_ble_out_deinit();
     const uint8_t token = 1;
     (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
 }

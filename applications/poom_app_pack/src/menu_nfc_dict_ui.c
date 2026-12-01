@@ -31,7 +31,7 @@
 #define MENU_NFC_DICT_PRIO (4U)
 
 #define MENU_NFC_DICT_MAX_FILES (24U)
-#define MENU_NFC_DICT_NAME_LEN (40U)
+#define MENU_NFC_DICT_NAME_LEN (64U)
 #define MENU_NFC_DICT_VISIBLE_ROWS (4U)
 
 #define HEADER_H (11)
@@ -72,6 +72,7 @@ static char s_sbus_user[] = "menu_nfc_dict";
  * follow. */
 static char s_files[MENU_NFC_DICT_MAX_FILES][MENU_NFC_DICT_NAME_LEN];
 static uint8_t s_file_count = 0U;
+static uint8_t s_skipped_long = 0U; /* names too long to store untruncated */
 static uint8_t s_sel = 0U;    /* 0 = export action, 1.. = file index + 1 */
 static uint8_t s_top = 0U;    /* scroll window top (in row units)          */
 static char s_status[22] = "";
@@ -90,8 +91,16 @@ static bool menu_nfc_dict_collect_cb_(const char* filename, size_t size_bytes,
     {
         return false; /* stop early */
     }
-    (void)snprintf(s_files[s_file_count], MENU_NFC_DICT_NAME_LEN, "%s",
-                   filename ? filename : "?");
+    /* A truncated name would load a different (or no) file: skip it. */
+    if((filename == NULL) || (strlen(filename) >= MENU_NFC_DICT_NAME_LEN))
+    {
+        if(s_skipped_long < UINT8_MAX)
+        {
+            s_skipped_long++;
+        }
+        return true;
+    }
+    (void)memcpy(s_files[s_file_count], filename, strlen(filename) + 1U);
     s_file_count++;
     return true;
 }
@@ -99,7 +108,13 @@ static bool menu_nfc_dict_collect_cb_(const char* filename, size_t size_bytes,
 static void menu_nfc_dict_refresh_files_(void)
 {
     s_file_count = 0U;
+    s_skipped_long = 0U;
     (void)poom_nfc_dict_list_files(menu_nfc_dict_collect_cb_, NULL);
+    if(s_skipped_long > 0U)
+    {
+        (void)snprintf(s_status, sizeof(s_status), "%u NAME(S) TOO LONG",
+                       (unsigned)s_skipped_long);
+    }
 }
 
 /* Total selectable rows: the export action + the files. */
@@ -233,16 +248,17 @@ static void menu_nfc_dict_do_clear_(void)
 
 static void menu_nfc_dict_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
 {
+    QueueHandle_t q = s_btn_q;
     (void)user_ctx;
     if(!s_active || msg == NULL || msg->len < sizeof(button_event_msg_t) ||
-       s_btn_q == NULL)
+       q == NULL)
     {
         return;
     }
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
     menu_nfc_dict_button_msg_t qmsg = {.button = ev.button, .event = ev.event};
-    (void)xQueueSend(s_btn_q, &qmsg, 0);
+    (void)xQueueSend(q, &qmsg, 0);
 }
 
 static void menu_nfc_dict_exit_(void)
@@ -411,8 +427,12 @@ void menu_nfc_dict_ui_show(void)
 
     if(s_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_nfc_dict_ui_task_, "menu_nfc_dict",
-                          MENU_NFC_DICT_STACK, NULL, MENU_NFC_DICT_PRIO,
-                          &s_ui_task);
+        if(xTaskCreate(menu_nfc_dict_ui_task_, "menu_nfc_dict",
+                       MENU_NFC_DICT_STACK, NULL, MENU_NFC_DICT_PRIO,
+                       &s_ui_task) != pdPASS)
+        {
+            s_ui_task = NULL;
+            menu_nfc_dict_exit_();
+        }
     }
 }

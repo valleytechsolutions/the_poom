@@ -207,6 +207,13 @@ static void menu_nfc_tune_exit_(void)
         }
     }
 
+    /* Unsubscribe first: it waits for an in-flight callback using the queue. */
+    if(s_menu_nfc_tune_buttons_subscribed)
+    {
+        (void)poom_sbus_unsubscribe_cb("input/button", menu_nfc_tune_button_cb_, s_menu_nfc_tune_sbus_user);
+        s_menu_nfc_tune_buttons_subscribed = false;
+    }
+
     if(s_menu_nfc_tune_btn_q != NULL)
     {
         QueueHandle_t q = s_menu_nfc_tune_btn_q;
@@ -214,11 +221,7 @@ static void menu_nfc_tune_exit_(void)
         vQueueDelete(q);
     }
 
-    if(s_menu_nfc_tune_buttons_subscribed)
-    {
-        (void)poom_sbus_unsubscribe_cb("input/button", menu_nfc_tune_button_cb_, s_menu_nfc_tune_sbus_user);
-        s_menu_nfc_tune_buttons_subscribed = false;
-    }
+    poom_nfc_controller_stop();
 
     const uint8_t token = 1;
     (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
@@ -267,7 +270,8 @@ static void menu_nfc_tune_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
     {
         return;
     }
-    if(s_menu_nfc_tune_btn_q == NULL)
+    QueueHandle_t q = s_menu_nfc_tune_btn_q;
+    if(q == NULL)
     {
         return;
     }
@@ -281,7 +285,7 @@ static void menu_nfc_tune_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
         .ts_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
     };
 
-    (void)xQueueSend(s_menu_nfc_tune_btn_q, &qmsg, 0);
+    (void)xQueueSend(q, &qmsg, 0);
 }
 
 /**
@@ -376,6 +380,8 @@ void menu_nfc_tuning_show(void)
         if(s_menu_nfc_tune_btn_q == NULL)
         {
             s_menu_nfc_tune_active = false;
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_nfc_tune_button_cb_, s_menu_nfc_tune_sbus_user);
+            s_menu_nfc_tune_buttons_subscribed = false;
             poom_arduboy_clear();
             poom_arduboy_set_text_size(1);
             poom_arduboy_set_cursor(18, 26);
@@ -390,11 +396,15 @@ void menu_nfc_tuning_show(void)
 
     if(s_menu_nfc_tune_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_nfc_tune_ui_task_,
-                          "menu_nfc_tune",
-                          MENU_NFC_TUNE_STACK,
-                          NULL,
-                          MENU_NFC_TUNE_PRIO,
-                          &s_menu_nfc_tune_ui_task);
+        if(xTaskCreate(menu_nfc_tune_ui_task_,
+                       "menu_nfc_tune",
+                       MENU_NFC_TUNE_STACK,
+                       NULL,
+                       MENU_NFC_TUNE_PRIO,
+                       &s_menu_nfc_tune_ui_task) != pdPASS)
+        {
+            s_menu_nfc_tune_ui_task = NULL;
+            menu_nfc_tune_exit_();
+        }
     }
 }
