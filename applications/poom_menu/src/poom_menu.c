@@ -36,6 +36,8 @@
 #endif
 #include "menu_cli_web.h"
 #include "menu_handshake_crack.h"
+#include "menu_security_audit.h"
+#include "menu_handshake_vault.h"
 #include "menu_control_music.h"
 #include "menu_deauth.h"
 #include "menu_deauth_detector.h"
@@ -80,6 +82,8 @@
 #include "menu_ssid_spam.h"
 #include "menu_tone.h"
 #include "menu_tv_off.h"
+#include "menu_ir_identify.h"
+#include "menu_remote_suite.h"
 #include "menu_wifi_detector.h"
 #include "poom_breakout.h"
 
@@ -95,6 +99,8 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "sd_card.h"
+
+#define MENU_BUTTON_PRESS_DOWN 0U
 
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK 4
@@ -158,6 +164,7 @@ typedef struct
 static TaskHandle_t s_menu_task = NULL;
 static bool s_detached = false;
 static bool s_input_subscribed = false;
+static bool s_ignore_exit_b_click;
 
 static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 
@@ -311,7 +318,6 @@ static void detach_menu_(void)
  */
 static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
 {
-    (void)msg;
     (void)user;
 
     if (!s_detached)
@@ -319,6 +325,10 @@ static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
 
+    /* These IR apps handle B on press-down. Its click can arrive after resume. */
+    s_ignore_exit_b_click = msg && msg->len == 1 &&
+                            (((const uint8_t*)msg->data)[0] == MENU_IR_IDENTIFY_RESUME_TOKEN ||
+                             ((const uint8_t*)msg->data)[0] == MENU_REMOTE_SUITE_RESUME_TOKEN);
     s_detached = false;
     if (!s_input_subscribed)
     {
@@ -564,11 +574,11 @@ static void action_wifi_detector_(void)
     menu_wifi_detector_show();
 }
 
-static void action_handshake_crack_(void)
+static void action_handshake_vault_(void)
 {
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
-    menu_handshake_crack_show();
+    menu_handshake_vault_show();
 }
 
 static void action_poomgotchi_(void)
@@ -600,6 +610,18 @@ static void action_sniffer_rt_(void)
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_sniffer_rt_show();
+}
+
+/**
+ * @brief Internal helper for `action_security_audit`.
+ *
+ * @return void
+ */
+static void action_security_audit_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_security_audit_show();
 }
 
 /**
@@ -954,6 +976,20 @@ static void action_ir_universal_(void)
     menu_ir_universal_show();
 }
 
+static void action_remote_suite_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_remote_suite_show();
+}
+
+static void action_ir_identify_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_ir_identify_show();
+}
+
 /**
  * @brief Internal helper for `action_tv_off`.
  *
@@ -1212,7 +1248,7 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"BLE DETECT", action_ble_detector_},
     {"FIND MY BEEP", action_findmy_beep_},
     {"WIFI DETECT", action_wifi_detector_},
-    {"CRACK HS", action_handshake_crack_},
+    {"HANDSHAKE VAULT", action_handshake_vault_},
     {"POOMGOTCHI", action_poomgotchi_},
     {"SNIFFER", action_pcap_snf_},
     {"SNNIFER RT", action_sniffer_rt_},
@@ -1226,6 +1262,7 @@ static const poom_menu_item_t s_apps_beast[] = {
 #endif
     {"WARDRIVING NODE", action_wardrive_node_},
     {"SCAN NET", action_arp_},
+    {"SECURITY AUDIT", action_security_audit_},
 
 #if CONFIG_ZB_ENABLED
     {"CLI ZIGBEE", action_cli_zigbee_},
@@ -1242,6 +1279,8 @@ static const poom_menu_item_t s_apps_zen[] = {
     {"NFC", action_nfc_},
     {"PICOPASS", action_picopass_},
     {"IR UNIV", action_ir_universal_},
+    {"IR DISCOVERY", action_ir_identify_},
+    {"REMOTE SUITE", action_remote_suite_},
     {"POOM WEB", action_cli_web_},
 };
 
@@ -1812,6 +1851,19 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
 
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
+
+    if (s_ignore_exit_b_click && ev.button == BUTTON_B)
+    {
+        if (ev.event == MENU_BUTTON_PRESS_DOWN)
+        {
+            s_ignore_exit_b_click = false;
+        }
+        else if (ev.event == BUTTON_SINGLE_CLICK)
+        {
+            s_ignore_exit_b_click = false;
+            return;
+        }
+    }
 
     if (ev.event != BUTTON_SINGLE_CLICK)
     {

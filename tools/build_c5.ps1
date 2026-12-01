@@ -66,9 +66,13 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
+    # Optional overlays are only passed when present (upstream folded the old
+    # sdkconfig.esp32c5.release overlay into sdkconfig.defaults).
     $defaults = @((Join-Path $sourceDir 'sdkconfig.defaults'),
                   (Join-Path $sourceDir 'sdkconfig.esp32c5.ram_optimization'),
-                  (Join-Path $sourceDir 'sdkconfig.esp32c5.release')) -join ';'
+                  (Join-Path $sourceDir 'sdkconfig.esp32c5.release')) |
+                Where-Object { Test-Path -LiteralPath $_ }
+    $defaults = $defaults -join ';'
     $idfArguments = @($idfScript, '-C', $sourceDir, '-B', $BuildDir,
                       '-D', 'IDF_TARGET=esp32c5',
                       '-D', "SDKCONFIG=$BuildDir\sdkconfig",
