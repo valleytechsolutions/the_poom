@@ -84,6 +84,8 @@ static QueueHandle_t s_btn_q = NULL;
 static char s_sbus_user[] = "menu_nfc_magic";
 
 static menu_nfc_magic_state_t s_state = MAGIC_STATE_IDLE;
+static volatile bool s_cancel_requested = false;
+static volatile bool s_busy = false; /* a long read/write op is running */
 static char s_status[22] = "READY";
 static char s_card_name[12] = "";
 
@@ -247,6 +249,77 @@ static nfc_card_type_t menu_nfc_magic_detect_(const poom_nfc_dump_t* dump)
     return nfc_ident_detect_nfca(atqa, dump->id.sak);
 }
 
+static bool menu_nfc_magic_cancel_cb_(void* user_ctx)
+{
+    (void)user_ctx;
+    return s_cancel_requested;
+}
+
+/* True if bytes 6..8 of a trailer are a valid MIFARE access-condition set
+ * (each Cx nibble is the complement of its stored inverse). */
+static bool menu_nfc_magic_access_valid_(const uint8_t t[16])
+{
+    const uint8_t nC1 = t[6] & 0x0FU;
+    const uint8_t nC2 = (uint8_t)((t[6] >> 4) & 0x0FU);
+    const uint8_t nC3 = t[7] & 0x0FU;
+    const uint8_t C1 = (uint8_t)((t[7] >> 4) & 0x0FU);
+    const uint8_t C2 = t[8] & 0x0FU;
+    const uint8_t C3 = (uint8_t)((t[8] >> 4) & 0x0FU);
+    return (C1 == (uint8_t)(nC1 ^ 0x0FU)) && (C2 == (uint8_t)(nC2 ^ 0x0FU)) &&
+           (C3 == (uint8_t)(nC3 ^ 0x0FU));
+}
+
+/* Patch recovered keys into each sector trailer of the image and drop trailers
+ * we can't safely clone. Recounts s_blocks_read afterwards. */
+static void menu_nfc_magic_patch_trailers_(void)
+{
+    for(uint16_t b = 0U; b < s_block_count; b++)
+    {
+        /* A trailer is the last block of its sector. */
+        const bool is_trailer =
+            (b + 1U >= s_block_count) ||
+            (poom_mifare_classic_sector_for_block((uint8_t)b) !=
+             poom_mifare_classic_sector_for_block((uint8_t)(b + 1U)));
+        if(!is_trailer || !s_block_ok[b])
+        {
+            continue;
+        }
+
+        const int sector = poom_mifare_classic_sector_for_block((uint8_t)b);
+        uint8_t key_a[6];
+        uint8_t key_b[6];
+        const bool have_a =
+            (sector >= 0) &&
+            poom_mifare_classic_get_sector_key((uint8_t)sector,
+                                               POOM_MIFARE_KEY_A, key_a);
+        const bool have_b =
+            (sector >= 0) &&
+            poom_mifare_classic_get_sector_key((uint8_t)sector,
+                                               POOM_MIFARE_KEY_B, key_b);
+
+        if(!have_a || !menu_nfc_magic_access_valid_(s_image[b]))
+        {
+            /* Can't rebuild a safe trailer: skip it rather than brick a sector. */
+            s_block_ok[b] = false;
+            continue;
+        }
+        (void)memcpy(&s_image[b][0], key_a, 6);
+        if(have_b)
+        {
+            (void)memcpy(&s_image[b][10], key_b, 6);
+        }
+    }
+
+    s_blocks_read = 0U;
+    for(uint16_t b = 0U; b < s_block_count; b++)
+    {
+        if(s_block_ok[b])
+        {
+            s_blocks_read++;
+        }
+    }
+}
+
 /* Step 1: recover keys and read the whole source card into s_image. */
 static void menu_nfc_magic_read_source_(void)
 {
@@ -300,11 +373,19 @@ static void menu_nfc_magic_read_source_(void)
     }
 
     menu_nfc_magic_draw_busy_("Recovering keys...");
-    (void)poom_nfc_dict_attack_run_ex(poom_nfc_dict_active(), true, true, NULL,
-                                      NULL, NULL, &res);
+    s_cancel_requested = false;
+    (void)poom_nfc_dict_attack_run_ex(poom_nfc_dict_active(), true, true,
+                                      menu_nfc_magic_cancel_cb_, NULL, NULL,
+                                      &res);
+    if(s_cancel_requested)
+    {
+        (void)snprintf(s_status, sizeof(s_status), "STOPPED");
+        menu_nfc_magic_stop_rf_();
+        return;
+    }
 
     menu_nfc_magic_draw_busy_("Reading blocks...");
-    uint16_t maxb = poom_mifare_classic_get_max_block();
+    uint16_t maxb = poom_mifare_classic_get_block_count();
     if(maxb > MENU_NFC_MAGIC_MAX_BLOCKS)
     {
         maxb = MENU_NFC_MAGIC_MAX_BLOCKS;
@@ -312,6 +393,10 @@ static void menu_nfc_magic_read_source_(void)
     s_block_count = maxb;
     for(uint16_t b = 0U; b < maxb; b++)
     {
+        if(s_cancel_requested)
+        {
+            break;
+        }
         uint8_t buf[16];
         if(poom_mifare_classic_read_block((uint8_t)b, buf))
         {
@@ -325,6 +410,14 @@ static void menu_nfc_magic_read_source_(void)
                                           (uint16_t)(b + 1U), maxb);
         }
     }
+
+    /* Sector-trailer blocks read back with Key A (and usually Key B) masked to
+     * zero, because keys are not readable. Patch the recovered keys back in so
+     * the clone carries the real keys rather than 000000000000. Access bytes
+     * (6..9) are readable, so keep them, but only if they are a valid MIFARE
+     * access-condition set; skip a trailer whose Key A is unknown or whose
+     * access bits are malformed rather than risk bricking the clone. */
+    menu_nfc_magic_patch_trailers_();
 
     menu_nfc_magic_stop_rf_();
 
@@ -382,11 +475,29 @@ static void menu_nfc_magic_write_target_(void)
     }
 
     menu_nfc_magic_draw_busy_("Writing magic...");
+    s_cancel_requested = false;
     for(uint16_t b = 0U; b < s_block_count; b++)
     {
+        if(s_cancel_requested)
+        {
+            break;
+        }
         if(!s_block_ok[b])
         {
             continue;
+        }
+        /* Block 0 holds UID+BCC+SAK+ATQA. Only clone it when it's a valid
+         * 4-byte-UID manufacturer block (BCC = UID0^UID1^UID2^UID3); a 7-byte
+         * UID source or a garbled read would write a bad BCC and can make a
+         * gen1a card unreadable, so skip it in that case. */
+        if(b == 0U)
+        {
+            const uint8_t bcc = (uint8_t)(s_image[0][0] ^ s_image[0][1] ^
+                                          s_image[0][2] ^ s_image[0][3]);
+            if(s_image[0][4] != bcc)
+            {
+                continue;
+            }
         }
         if(poom_nfc_magic_gen1a_write_block((uint8_t)b, s_image[b]))
         {
@@ -426,6 +537,30 @@ static void menu_nfc_magic_write_target_(void)
     }
 }
 
+/* Run a long op with the busy flag set, then drain any buttons queued while it
+ * ran so they don't replay as menu presses afterward. */
+static void menu_nfc_magic_do_read_(void)
+{
+    s_busy = true;
+    menu_nfc_magic_read_source_();
+    s_busy = false;
+    if(s_btn_q != NULL)
+    {
+        (void)xQueueReset(s_btn_q);
+    }
+}
+
+static void menu_nfc_magic_do_write_(void)
+{
+    s_busy = true;
+    menu_nfc_magic_write_target_();
+    s_busy = false;
+    if(s_btn_q != NULL)
+    {
+        (void)xQueueReset(s_btn_q);
+    }
+}
+
 static void menu_nfc_magic_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
 {
     (void)user_ctx;
@@ -436,6 +571,16 @@ static void menu_nfc_magic_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx
     }
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
+
+    /* While a long read/write runs, a B press cancels it cooperatively and is
+     * consumed here so it is not also queued (which would otherwise replay as
+     * an exit / next-step press once the op finishes). */
+    if(s_busy && ev.event == BUTTON_SINGLE_CLICK && ev.button == BTN_B)
+    {
+        s_cancel_requested = true;
+        return;
+    }
+
     menu_nfc_magic_button_msg_t qmsg = {.button = ev.button, .event = ev.event};
     (void)xQueueSend(s_btn_q, &qmsg, 0);
 }
@@ -505,7 +650,7 @@ static void menu_nfc_magic_ui_task_(void* arg)
         {
             if(msg.button == BTN_A)
             {
-                menu_nfc_magic_read_source_();
+                menu_nfc_magic_do_read_();
                 s_state = (s_blocks_read > 0U) ? MAGIC_STATE_SRC_DONE
                                                : MAGIC_STATE_IDLE;
                 if(s_state == MAGIC_STATE_SRC_DONE)
@@ -526,13 +671,13 @@ static void menu_nfc_magic_ui_task_(void* arg)
         {
             if(msg.button == BTN_A)
             {
-                menu_nfc_magic_write_target_();
+                menu_nfc_magic_do_write_();
                 s_state = MAGIC_STATE_WRITE_DONE;
                 menu_nfc_magic_draw_write_done_();
             }
             else if(msg.button == BTN_UP)
             {
-                menu_nfc_magic_read_source_();
+                menu_nfc_magic_do_read_();
                 s_state = (s_blocks_read > 0U) ? MAGIC_STATE_SRC_DONE
                                                : MAGIC_STATE_IDLE;
                 if(s_state == MAGIC_STATE_SRC_DONE)
@@ -553,7 +698,7 @@ static void menu_nfc_magic_ui_task_(void* arg)
         {
             if(msg.button == BTN_A)
             {
-                menu_nfc_magic_write_target_();
+                menu_nfc_magic_do_write_();
                 menu_nfc_magic_draw_write_done_();
             }
             else if(msg.button == BTN_B)
@@ -617,8 +762,27 @@ void menu_nfc_magic_show(void)
 
     if(s_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_nfc_magic_ui_task_, "menu_nfc_magic",
-                          MENU_NFC_MAGIC_STACK, NULL, MENU_NFC_MAGIC_PRIO,
-                          &s_ui_task);
+        if(xTaskCreate(menu_nfc_magic_ui_task_, "menu_nfc_magic",
+                       MENU_NFC_MAGIC_STACK, NULL, MENU_NFC_MAGIC_PRIO,
+                       &s_ui_task) != pdPASS)
+        {
+            s_ui_task = NULL;
+            s_active = false;
+            if(s_buttons_subscribed)
+            {
+                (void)poom_sbus_unsubscribe_cb(
+                    "input/button", menu_nfc_magic_button_cb_, s_sbus_user);
+                s_buttons_subscribed = false;
+            }
+            if(s_btn_q != NULL)
+            {
+                QueueHandle_t q = s_btn_q;
+                s_btn_q = NULL;
+                vQueueDelete(q);
+            }
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token,
+                                    sizeof(token), 0);
+        }
     }
 }
