@@ -178,6 +178,7 @@ typedef enum
     MENU_NFC_STATE_RESTORE_SD_LIST,
     MENU_NFC_STATE_RESTORE_MODE,
     MENU_NFC_STATE_STORAGE_LIST,
+    MENU_NFC_STATE_STORAGE_DETAIL,
     MENU_NFC_STATE_STORAGE_CONFIRM_DEL,
     MENU_NFC_STATE_STORAGE_CONFIRM_CLEAR,
     MENU_NFC_STATE_INFO,
@@ -4572,10 +4573,65 @@ static void menu_nfc_draw_storage_list_(void)
     }
 
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:DEL R:CLR"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    (void)poom_arduboy_print(F("A:DEL R:CLR L:INFO"));
 
+    poom_arduboy_display();
+}
+
+/**
+ * @brief Detail view for the selected saved card: full UID + type + SAK.
+ *
+ * @return void
+ */
+static void menu_nfc_draw_storage_detail_(void)
+{
+    const int count = (int)s_store_cache.count;
+    if (count == 0)
+    {
+        s_state = MENU_NFC_STATE_STORAGE_LIST;
+        return;
+    }
+    if (s_store_selected < 0)
+    {
+        s_store_selected = 0;
+    }
+    if (s_store_selected > (count - 1))
+    {
+        s_store_selected = count - 1;
+    }
+    const poom_nfc_card_id_t *id = &s_store_cache.cards[s_store_selected];
+
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+    poom_arduboy_set_cursor(2, 2);
+    (void)poom_arduboy_print(F("CARD DETAIL"));
+    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
+
+    char line[40];
+    (void)snprintf(line, sizeof(line), "Type: %.14s",
+                   nfc_ident_card_type_to_str(id->type));
+    poom_arduboy_set_cursor(2, 16);
+    (void)poom_arduboy_print(line);
+
+    (void)snprintf(line, sizeof(line), "Card %d/%d  SAK:%02X",
+                   s_store_selected + 1, count, (unsigned)id->sak);
+    poom_arduboy_set_cursor(2, 26);
+    (void)poom_arduboy_print(line);
+
+    char uid[POOM_NFC_CARD_UID_MAX * 2U + 1U];
+    menu_nfc_format_uid_hex_(id, uid, sizeof(uid));
+    (void)snprintf(line, sizeof(line), "UID:%.17s", uid);
+    poom_arduboy_set_cursor(2, 36);
+    (void)poom_arduboy_print(line);
+    if (strlen(uid) > 17U)
+    {
+        (void)snprintf(line, sizeof(line), "    %.21s", uid + 17);
+        poom_arduboy_set_cursor(2, 46);
+        (void)poom_arduboy_print(line);
+    }
+
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(F("U/D:CARD  B:BACK"));
     poom_arduboy_display();
 }
 
@@ -6411,6 +6467,10 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             s_state = MENU_NFC_STATE_MAIN;
         }
+        else if (s_state == MENU_NFC_STATE_STORAGE_DETAIL)
+        {
+            s_state = MENU_NFC_STATE_STORAGE_LIST;
+        }
         else
         {
             s_state = MENU_NFC_STATE_MAIN;
@@ -6846,6 +6906,29 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             s_state = MENU_NFC_STATE_STORAGE_CONFIRM_DEL;
             menu_nfc_request_redraw_();
         }
+        else if (ev.button == BTN_LEFT)
+        {
+            if (s_store_cache.count > 0U)
+            {
+                s_state = MENU_NFC_STATE_STORAGE_DETAIL;
+                menu_nfc_request_redraw_();
+            }
+        }
+        return;
+    }
+
+    if (s_state == MENU_NFC_STATE_STORAGE_DETAIL)
+    {
+        if (ev.button == BTN_UP)
+        {
+            s_store_selected--;
+            menu_nfc_request_redraw_();
+        }
+        else if (ev.button == BTN_DOWN)
+        {
+            s_store_selected++;
+            menu_nfc_request_redraw_();
+        }
         return;
     }
 
@@ -7114,6 +7197,7 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_RESTORE_SD_LIST:      menu_nfc_draw_emulate_sd_list_(); break;
                 case MENU_NFC_STATE_RESTORE_MODE:         menu_nfc_draw_restore_mode_(); break;
                 case MENU_NFC_STATE_STORAGE_LIST:         menu_nfc_draw_storage_list_(); break;
+                case MENU_NFC_STATE_STORAGE_DETAIL:       menu_nfc_draw_storage_detail_(); break;
                 case MENU_NFC_STATE_STORAGE_CONFIRM_DEL:  menu_nfc_draw_confirm_("Delete selected?"); break;
                 case MENU_NFC_STATE_STORAGE_CONFIRM_CLEAR: menu_nfc_draw_confirm_("Clear ALL cards?"); break;
                 case MENU_NFC_STATE_INFO:                 menu_nfc_draw_info_(); break;
