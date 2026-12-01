@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "Arduboy2.h"
@@ -187,7 +188,9 @@ static void menu_nfc_keys_draw_live_(void)
     for(uint8_t row = 0U; row < 4U; row++)
     {
         const uint8_t s = (uint8_t)(first + row);
-        const int16_t y = (int16_t)(23 + row * 9);
+        /* 22,30,38,46 — the 4th row clears the footer at y=56 (9px spacing
+         * from y=23 put it at y=50 and overlapped). */
+        const int16_t y = (int16_t)(22 + row * 8);
         if(s >= s_sec_cnt)
         {
             break;
@@ -535,26 +538,39 @@ static void menu_nfc_keys_recover_(void)
  * to SD, so the keys are reused by later attacks and survive a power cycle. */
 static void menu_nfc_keys_save_keys_(void)
 {
-    size_t added = 0U;
     size_t written = 0U;
+
+    /* Save ONLY the keys recovered from this card to recovered.dic, not the
+     * whole active dictionary (which also holds the ~2040-key SD list). Build a
+     * small temporary dict on the heap; the active dict is far too large for
+     * this task's stack. The recovered keys are also folded into the active
+     * dict so they're reused by later attacks this session. */
+    poom_nfc_dict_t* tmp = (poom_nfc_dict_t*)calloc(1U, sizeof(*tmp));
+    if(tmp == NULL)
+    {
+        (void)snprintf(s_status, sizeof(s_status), "SAVE OOM");
+        return;
+    }
+    poom_nfc_dict_clear(tmp);
 
     for(uint8_t s = 0U; s < s_sec_cnt; s++)
     {
-        if(s_a_known[s] && poom_nfc_dict_add_key(poom_nfc_dict_active(),
-                                                 s_a_key[s]))
+        if(s_a_known[s])
         {
-            added++;
+            (void)poom_nfc_dict_add_key(tmp, s_a_key[s]);
+            (void)poom_nfc_dict_add_key(poom_nfc_dict_active(), s_a_key[s]);
         }
-        if(s_b_known[s] && poom_nfc_dict_add_key(poom_nfc_dict_active(),
-                                                 s_b_key[s]))
+        if(s_b_known[s])
         {
-            added++;
+            (void)poom_nfc_dict_add_key(tmp, s_b_key[s]);
+            (void)poom_nfc_dict_add_key(poom_nfc_dict_active(), s_b_key[s]);
         }
     }
-    (void)added;
 
-    const esp_err_t err = poom_nfc_dict_save_file(
-        "recovered.dic", poom_nfc_dict_active(), &written);
+    const esp_err_t err =
+        poom_nfc_dict_save_file("recovered.dic", tmp, &written);
+    free(tmp);
+
     if(err == ESP_OK)
     {
         (void)snprintf(s_status, sizeof(s_status), "SAVED %u KEYS",
@@ -694,6 +710,12 @@ static void menu_nfc_keys_ui_task_(void* arg)
             {
                 s_state = KEYS_STATE_RECOVER;
                 menu_nfc_keys_recover_();
+                /* Drop presses queued during the multi-second recover so they
+                 * don't replay (e.g. an A that would immediately DUMP). */
+                if(s_btn_q != NULL)
+                {
+                    (void)xQueueReset(s_btn_q);
+                }
                 menu_nfc_keys_draw_done_();
             }
             else if(msg.button == BTN_B)
@@ -706,6 +728,10 @@ static void menu_nfc_keys_ui_task_(void* arg)
             if(msg.button == BTN_A)
             {
                 menu_nfc_keys_dump_();
+                if(s_btn_q != NULL)
+                {
+                    (void)xQueueReset(s_btn_q);
+                }
                 menu_nfc_keys_draw_done_();
             }
             else if(msg.button == BTN_RIGHT)
@@ -730,6 +756,10 @@ static void menu_nfc_keys_ui_task_(void* arg)
                 menu_nfc_keys_stop_rf_();
                 s_state = KEYS_STATE_RECOVER;
                 menu_nfc_keys_recover_();
+                if(s_btn_q != NULL)
+                {
+                    (void)xQueueReset(s_btn_q);
+                }
                 menu_nfc_keys_draw_done_();
             }
             else if(msg.button == BTN_B)
@@ -739,10 +769,12 @@ static void menu_nfc_keys_ui_task_(void* arg)
         }
         else if(s_state == KEYS_STATE_VIEW)
         {
-            const uint16_t maxb = poom_mifare_classic_get_max_block();
+            /* block COUNT, so the last block (index count-1) is reachable;
+             * get_max_block() is the last index, which stopped one short. */
+            const uint16_t count = poom_mifare_classic_get_block_count();
             if(msg.button == BTN_DOWN)
             {
-                if((uint16_t)(s_view_block + 1U) < maxb)
+                if((uint16_t)(s_view_block + 1U) < count)
                 {
                     s_view_block++;
                 }
@@ -816,8 +848,27 @@ void menu_nfc_keys_show(void)
 
     if(s_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_nfc_keys_ui_task_, "menu_nfc_keys",
-                          MENU_NFC_KEYS_STACK, NULL, MENU_NFC_KEYS_PRIO,
-                          &s_ui_task);
+        if(xTaskCreate(menu_nfc_keys_ui_task_, "menu_nfc_keys",
+                       MENU_NFC_KEYS_STACK, NULL, MENU_NFC_KEYS_PRIO,
+                       &s_ui_task) != pdPASS)
+        {
+            s_ui_task = NULL;
+            s_active = false;
+            if(s_buttons_subscribed)
+            {
+                (void)poom_sbus_unsubscribe_cb(
+                    "input/button", menu_nfc_keys_button_cb_, s_sbus_user);
+                s_buttons_subscribed = false;
+            }
+            if(s_btn_q != NULL)
+            {
+                QueueHandle_t q = s_btn_q;
+                s_btn_q = NULL;
+                vQueueDelete(q);
+            }
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token,
+                                    sizeof(token), 0);
+        }
     }
 }
