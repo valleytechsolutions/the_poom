@@ -78,6 +78,7 @@ static menu_nfc_nfcv_state_t s_state = NFCV_STATE_IDLE;
 static volatile bool s_cancel_requested = false;
 static volatile bool s_busy = false;
 static char s_status[22] = "READY";
+static char s_save_status[22] = ""; /* result of last SAVE, "" if none */
 static int s_scroll = 0; /* first visible block in VIEW */
 
 /* Result of the last read. */
@@ -194,16 +195,26 @@ static void menu_nfc_nfcv_draw_done_(void)
     poom_arduboy_set_cursor(2, 34);
     (void)poom_arduboy_print(line);
 
-    (void)snprintf(line, sizeof(line), "Read %u/%u",
-                   (unsigned)s_card.blocks_read, (unsigned)s_card.block_count);
+    if(s_save_status[0] != '\0')
+    {
+        (void)snprintf(line, sizeof(line), "%s", s_save_status);
+    }
+    else
+    {
+        (void)snprintf(line, sizeof(line), "Read %u/%u",
+                       (unsigned)s_card.blocks_read,
+                       (unsigned)s_card.block_count);
+    }
     poom_arduboy_set_cursor(2, 44);
     (void)poom_arduboy_print(line);
 
     poom_arduboy_set_cursor(0, 56);
     (void)poom_arduboy_print(F("A:VIEW"));
-    poom_arduboy_set_cursor(58, 56);
-    (void)poom_arduboy_print(F("U:RESCAN"));
-    poom_arduboy_set_cursor(116, 56);
+    poom_arduboy_set_cursor(40, 56);
+    (void)poom_arduboy_print(F("U:SCAN"));
+    poom_arduboy_set_cursor(80, 56);
+    (void)poom_arduboy_print(F("D:SAVE"));
+    poom_arduboy_set_cursor(122, 56);
     (void)poom_arduboy_print(F("B"));
     poom_arduboy_display();
 }
@@ -266,10 +277,33 @@ static void menu_nfc_nfcv_progress_cb_(uint16_t completed, uint16_t total,
     }
 }
 
+static void menu_nfc_nfcv_save_(void)
+{
+    char path[96];
+    if(s_card.blocks_read == 0U)
+    {
+        (void)snprintf(s_save_status, sizeof(s_save_status), "NOTHING TO SAVE");
+        return;
+    }
+    menu_nfc_nfcv_draw_busy_("Saving to SD...");
+    if(poom_nfc_nfcv_save_dump(&s_card, "/nfc", path, sizeof(path)))
+    {
+        /* Show just the file name tail to fit the line. */
+        const char* name = strrchr(path, '/');
+        name = name ? (name + 1) : path;
+        (void)snprintf(s_save_status, sizeof(s_save_status), "SAVED %.14s", name);
+    }
+    else
+    {
+        (void)snprintf(s_save_status, sizeof(s_save_status), "SAVE FAILED");
+    }
+}
+
 static void menu_nfc_nfcv_read_(void)
 {
     menu_nfc_nfcv_draw_busy_("Scanning...");
     s_cancel_requested = false;
+    s_save_status[0] = '\0';
 
     bool ok = poom_nfc_nfcv_read(&s_card, MENU_NFC_NFCV_SCAN_MS,
                                  menu_nfc_nfcv_cancel_cb_,
@@ -450,6 +484,17 @@ static void menu_nfc_nfcv_ui_task_(void* arg)
                     menu_nfc_nfcv_draw_idle_();
                 }
             }
+            else if(msg.button == BTN_DOWN)
+            {
+                s_busy = true;
+                menu_nfc_nfcv_save_();
+                s_busy = false;
+                if(s_btn_q != NULL)
+                {
+                    (void)xQueueReset(s_btn_q);
+                }
+                menu_nfc_nfcv_draw_done_();
+            }
             else if(msg.button == BTN_B)
             {
                 s_exit_requested = true;
@@ -487,6 +532,7 @@ void menu_nfc_nfcv_show(void)
     s_scroll = 0;
     memset(&s_card, 0, sizeof(s_card));
     (void)snprintf(s_status, sizeof(s_status), "READY");
+    s_save_status[0] = '\0';
 
     if(!s_buttons_subscribed)
     {
