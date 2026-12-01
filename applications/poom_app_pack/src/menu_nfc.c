@@ -4,6 +4,7 @@
 #include "menu_nfc.h"
 #include "menu_nfc_keys.h"
 #include "menu_nfc_dict_ui.h"
+#include "menu_nfc_magic.h"
 
 #include <errno.h>
 #include <ctype.h>
@@ -147,6 +148,7 @@ typedef enum
     MENU_NFC_OPT_EMULATE,
     MENU_NFC_OPT_RESTORE,
     MENU_NFC_OPT_KEYS,
+    MENU_NFC_OPT_MAGIC,
     MENU_NFC_OPT_DICT,
     MENU_NFC_OPT_STORAGE,
     MENU_NFC_OPT_COUNT,
@@ -188,6 +190,7 @@ static const char* menu_nfc_main_option_label_(menu_nfc_opt_t option)
         case MENU_NFC_OPT_EMULATE: return "EMULATE";
         case MENU_NFC_OPT_RESTORE: return "RESTORE MFC";
         case MENU_NFC_OPT_KEYS: return "KEYS";
+        case MENU_NFC_OPT_MAGIC: return "MAGIC";
         case MENU_NFC_OPT_DICT: return "DICT";
         case MENU_NFC_OPT_STORAGE: return "STORAGE";
         default: return "";
@@ -6467,6 +6470,13 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                  * this menu down without re-attaching ZEN; the scene owns the
                  * display + buttons and returns to ZEN when it exits. */
                 s_menu_nfc_pending_launch = menu_nfc_keys_show;
+                s_menu_nfc_suppress_resume = true;
+                s_menu_nfc_exit_requested = true;
+            }
+            else if(s_opt == MENU_NFC_OPT_MAGIC)
+            {
+                /* Hand off to the gen1a magic-card cloning scene. */
+                s_menu_nfc_pending_launch = menu_nfc_magic_show;
                 s_menu_nfc_suppress_resume = true;
                 s_menu_nfc_exit_requested = true;
             }

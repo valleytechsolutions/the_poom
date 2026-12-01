@@ -154,4 +154,4 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "-O2"
 )
 
-# touch: re-glob sources (menu_nfc_dict_ui.c)
+# touch: re-glob sources (menu_nfc_dict_ui.c, menu_nfc_magic.c)

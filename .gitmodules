@@ -1,6 +1,7 @@
 [submodule "applications/poom_nfc"]
 	path = applications/poom_nfc
-	url = https://github.com/The-POOM/poom_nfc.git
+	url = https://github.com/valleytechsolutions/poom_nfc.git
+	branch = nfc-gen1a-attacks
 [submodule "third-party/nfcal"]
 	path = third-party/nfcal
 	url = https://github.com/The-POOM/nfcal.git
