@@ -23,6 +23,17 @@ static poom_sbus_topic_slot_t s_poom_sbus_topics[POOM_SBUS_MAX_TOPICS];
 static SemaphoreHandle_t s_poom_sbus_lock = NULL;
 static QueueHandle_t s_poom_sbus_dispatch_q = NULL;
 static TaskHandle_t s_poom_sbus_dispatch_task = NULL;
+/* Held by the dispatcher while it runs callbacks. Unsubscribe takes it once so
+ * it returns only after any in-flight callback for that topic has finished,
+ * which lets apps free their queues/state right after unsubscribing. */
+static SemaphoreHandle_t s_poom_sbus_dispatch_lock = NULL;
+
+/* Upper bound for the unsubscribe fence; a callback blocked longer than this
+ * (it should never block) no longer delays the caller. */
+#define POOM_SBUS_UNSUB_FENCE_MS 1000U
+/* Must-deliver topic: losing it leaves the launcher detached with dead input. */
+#define POOM_SBUS_RESUME_TOPIC "poom/menu/resume"
+#define POOM_SBUS_RESUME_SEND_MS 250U
 
 /**
  * @brief Returns the current tick timestamp in milliseconds.
@@ -130,13 +141,18 @@ static void poom_sbus_dispatcher_task_(void *arg)
                 poom_sbus_unlock_();
             }
 
-            for(uint8_t i = 0; i < count; i++)
+            if(count > 0U)
             {
-                if(callbacks[i] != NULL)
+                (void)xSemaphoreTake(s_poom_sbus_dispatch_lock, portMAX_DELAY);
+                for(uint8_t i = 0; i < count; i++)
                 {
-                    callbacks[i](&msg, users[i]);
-                    taskYIELD();
+                    if(callbacks[i] != NULL)
+                    {
+                        callbacks[i](&msg, users[i]);
+                    }
                 }
+                (void)xSemaphoreGive(s_poom_sbus_dispatch_lock);
+                taskYIELD();
             }
         }
     }
@@ -154,6 +170,10 @@ void poom_sbus_init(void)
     {
         s_poom_sbus_lock = xSemaphoreCreateMutex();
     }
+    if(s_poom_sbus_dispatch_lock == NULL)
+    {
+        s_poom_sbus_dispatch_lock = xSemaphoreCreateMutex();
+    }
 }
 
 /**
@@ -169,7 +189,7 @@ bool poom_sbus_start(UBaseType_t task_priority, uint32_t task_stack_words)
         poom_sbus_init();
     }
 
-    if(s_poom_sbus_lock == NULL)
+    if((s_poom_sbus_lock == NULL) || (s_poom_sbus_dispatch_lock == NULL))
     {
         return false;
     }
@@ -345,6 +365,18 @@ bool poom_sbus_unsubscribe_cb(const char *topic, poom_sbus_handler_t cb, void *u
     }
 
     poom_sbus_unlock_();
+
+    /* Fence: wait for a callback the dispatcher may already be running with a
+     * copy of the old handler list. Skipped on the dispatcher itself (a
+     * callback unsubscribing is by definition not concurrently running). */
+    if((s_poom_sbus_dispatch_lock != NULL) &&
+       (xTaskGetCurrentTaskHandle() != s_poom_sbus_dispatch_task))
+    {
+        if(xSemaphoreTake(s_poom_sbus_dispatch_lock, pdMS_TO_TICKS(POOM_SBUS_UNSUB_FENCE_MS)) == pdTRUE)
+        {
+            (void)xSemaphoreGive(s_poom_sbus_dispatch_lock);
+        }
+    }
     return true;
 }
 
@@ -376,5 +408,20 @@ bool poom_sbus_publish(const char *topic, const void *data, size_t len, TickType
     msg.topic[POOM_SBUS_TOPIC_NAME_MAX - 1] = '\0';
     memcpy(msg.data, data, len);
 
+    if((to < pdMS_TO_TICKS(POOM_SBUS_RESUME_SEND_MS)) &&
+       (strncmp(topic, POOM_SBUS_RESUME_TOPIC, POOM_SBUS_TOPIC_NAME_MAX) == 0) &&
+       (xTaskGetCurrentTaskHandle() != s_poom_sbus_dispatch_task))
+    {
+        /* Never drop the launcher's resume because the queue is momentarily
+         * full of button events (the menu would stay detached forever). The
+         * dispatcher itself can't wait on its own queue, so it keeps `to`. */
+        to = pdMS_TO_TICKS(POOM_SBUS_RESUME_SEND_MS);
+    }
+
     return (xQueueSend(s_poom_sbus_dispatch_q, &msg, to) == pdPASS);
+}
+
+UBaseType_t poom_sbus_queue_spaces(void)
+{
+    return (s_poom_sbus_dispatch_q != NULL) ? uxQueueSpacesAvailable(s_poom_sbus_dispatch_q) : 0U;
 }

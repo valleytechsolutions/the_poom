@@ -78,7 +78,7 @@
 #endif
 
 #ifndef BUTTON_LONG_PRESS_START
-#define BUTTON_LONG_PRESS_START (6U)
+#define BUTTON_LONG_PRESS_START (7U) /* iot_button enum value */
 #endif
 
 typedef struct

@@ -65,13 +65,13 @@
 /* Managed-button long-press event codes (same values the sibling menus use as
  * a fallback when the component headers are not on the include path). */
 #ifndef BUTTON_LONG_PRESS_START
-#define BUTTON_LONG_PRESS_START (6U)
+#define BUTTON_LONG_PRESS_START (7U) /* iot_button enum value */
 #endif
 #ifndef BUTTON_LONG_PRESS_HOLD
-#define BUTTON_LONG_PRESS_HOLD (7U)
+#define BUTTON_LONG_PRESS_HOLD (8U)
 #endif
 #ifndef BUTTON_LONG_PRESS_UP
-#define BUTTON_LONG_PRESS_UP (8U)
+#define BUTTON_LONG_PRESS_UP (9U)
 #endif
 
 #define SA_TASK_STACK        (6144)  /* measured peak ~2.4 KB; ~3.7 KB margin */

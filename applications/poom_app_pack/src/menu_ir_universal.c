@@ -95,15 +95,15 @@
 #endif
 
 #ifndef BUTTON_LONG_PRESS_START
-#define BUTTON_LONG_PRESS_START (6U)
+#define BUTTON_LONG_PRESS_START (7U) /* iot_button enum value */
 #endif
 
 #ifndef BUTTON_LONG_PRESS_HOLD
-#define BUTTON_LONG_PRESS_HOLD (7U)
+#define BUTTON_LONG_PRESS_HOLD (8U)
 #endif
 
 #ifndef BUTTON_LONG_PRESS_UP
-#define BUTTON_LONG_PRESS_UP (8U)
+#define BUTTON_LONG_PRESS_UP (9U)
 #endif
 
 typedef enum
