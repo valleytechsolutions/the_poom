@@ -40,6 +40,10 @@
 #define MENU_NFC_KEYS_MAX_SECTORS (40U)
 #define MENU_NFC_KEYS_SCAN_MS (1500U)
 #define MENU_NFC_KEYS_DUMP_DIR "/nfc"
+/* System MIFARE Classic dictionary on the SD card (relative to /nfc/dict).
+ * Shipped on the card so the large key list stays off flash; auto-loaded by the
+ * KEYS recovery flow when no dictionary has been loaded manually. */
+#define MENU_NFC_KEYS_SD_DICT_FILE "mf_classic_dict.dic"
 
 #define HEADER_H (11)
 
@@ -488,6 +492,16 @@ static void menu_nfc_keys_recover_(void)
         menu_nfc_keys_stop_rf_();
         s_state = KEYS_STATE_DONE;
         return;
+    }
+
+    /* Prefer a dictionary on the SD card so the big community key list lives on
+     * removable storage, not in flash. If nothing has been loaded via the DICT
+     * scene yet, auto-load the system dictionary; the built-in core set is still
+     * passed as a fallback below. */
+    if(poom_nfc_dict_count(poom_nfc_dict_active()) == 0U)
+    {
+        (void)poom_nfc_dict_load_file(MENU_NFC_KEYS_SD_DICT_FILE,
+                                      poom_nfc_dict_active());
     }
 
     menu_nfc_keys_draw_busy_("Recovering keys...");
