@@ -16,3 +16,22 @@ image small and lets you expand coverage without reflashing.
   `*.dic` files in the same folder and pick them in the DICT scene.
 
 Card path on the device: `/nfc/dict/mf_classic_dict.dic`.
+
+## LOOKOUT watch list — `lookout/`
+
+- `targets.csv` — your own detection rules for **BEAST > THREAT DETECT**
+  (LOOKOUT and the WATCH presets). Each line is `kind,value,category[,label]`
+  where kind is `oui`, `mac`, `name`, `ssid`, `company` or `uuid16`; the file
+  header explains every field. The examples ship commented out, so nothing
+  extra is matched until you enable a line. Rules are read when a scan
+  starts; while nothing is detected yet the listening screen shows `SD <n>`
+  with the number of rules in use.
+- `lookout_log.csv` — written by LOOKOUT when **SETTINGS > SD LOG** is on:
+  one CSV row per new detection (uptime, time into the scan, radio, address,
+  type, grade, RSSI, channel, name, evidence). Delete it any time.
+
+The built-in signatures and their classifier (about 16 KB of flash, of which
+the vendor table is about 2 KB) stay in the firmware so LOOKOUT works with no
+card inserted; the SD file only adds to them.
+
+Card paths on the device: `/lookout/targets.csv`, `/lookout/lookout_log.csv`.

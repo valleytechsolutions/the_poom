@@ -1,0 +1,26 @@
+# LOOKOUT watch list (POOM: BEAST > THREAT DETECT)
+# Card path: /lookout/targets.csv - read once each time a scan starts.
+#
+# One rule per line:   kind,value,category[,label]
+#   kind      oui | mac | name | ssid | company | uuid16
+#   value     oui:     3 bytes, e.g. 00:25:DF
+#             mac:     6 bytes, e.g. 00:25:DF:12:34:56
+#             name:    text found anywhere in a BLE name (not case sensitive)
+#             ssid:    text found anywhere in a Wi-Fi beacon/probe SSID
+#             company: BLE manufacturer company ID in hex, e.g. 0x034D
+#             uuid16:  BLE 16-bit service UUID in hex, e.g. 0xFD5A
+#   category  FLOCK ALPR RAVEN AXON RING CAMERA GLASSES DRONE AIRTAG SMARTTAG
+#             TILE GOOGLE FLIPPER HACKTOOL SKIMMER IBEACON WATCH
+#   label     optional, up to 23 characters, shown on the device screen
+#
+# A watch-list hit counts as a MEDIUM match. Built-in STRONG matches win.
+# Up to 64 rules; lines starting with # are comments; max 127 characters.
+# Remove the leading "# " from an example below to turn it on.
+#
+kind,value,category,label
+# mac,AA:BB:CC:DD:EE:FF,WATCH,My test device
+# name,MyTracker,WATCH,Named tracker
+# ssid,ExampleCamNet,CAMERA,Example camera Wi-Fi
+# oui,00:25:DF,AXON,Axon OUI (built in too)
+# company,0x034D,AXON,Axon company ID
+# uuid16,0xFD5A,SMARTTAG,SmartTag service
