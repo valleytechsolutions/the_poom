@@ -6,7 +6,7 @@
 #   value     oui:     3 bytes, e.g. 00:25:DF
 #             mac:     6 bytes, e.g. 00:25:DF:12:34:56
 #             name:    text found anywhere in a BLE name (not case sensitive)
-#             ssid:    text found anywhere in a Wi-Fi beacon/probe SSID
+#             ssid:    text found anywhere in the SSID an access point announces
 #             company: BLE manufacturer company ID in hex, e.g. 0x034D
 #             uuid16:  BLE 16-bit service UUID in hex, e.g. 0xFD5A
 #   category  FLOCK ALPR RAVEN AXON RING CAMERA GLASSES DRONE AIRTAG SMARTTAG

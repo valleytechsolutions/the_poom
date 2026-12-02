@@ -180,7 +180,7 @@ per line, `kind,value,category[,label]`:
 | `oui` | 3-byte address prefix, `00:25:DF` |
 | `mac` | full address, `AA:BB:CC:DD:EE:FF` |
 | `name` | text anywhere in a BLE name, any case |
-| `ssid` | text anywhere in a Wi-Fi beacon or probe SSID, any case |
+| `ssid` | text anywhere in the SSID an access point announces (beacons and probe responses), any case |
 | `company` | BLE manufacturer company ID, `0x034D` |
 | `uuid16` | BLE 16-bit service UUID, `0xFD5A` |
 
