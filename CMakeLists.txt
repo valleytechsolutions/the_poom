@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.16)
 #
 set(POOM_FIRMWARE_VERSION "")
 set(POOM_FW_VERSION "1.0")
-set(POOM_FW_RELEASE "17")
+set(POOM_FW_RELEASE "18")
 
 if(DEFINED ENV{POOM_FIRMWARE_VERSION} AND NOT "$ENV{POOM_FIRMWARE_VERSION}" STREQUAL "")
     set(POOM_FIRMWARE_VERSION "$ENV{POOM_FIRMWARE_VERSION}")
@@ -85,6 +85,7 @@ set(MODULES
     # Local modules
     nfcal
     poom_ble_scan
+    poom_findmy_beep
     poom_boot_policy
     poom_buz_theme
     poom_button_sound
@@ -125,6 +126,7 @@ set(MODULES
     poom_breakout
     poom_menu
     poom_nfc
+    poom_nfc_dict
     poom_picopass
     poom_motion_midi
     poom_ble_hid
@@ -134,6 +136,8 @@ set(MODULES
     poom_ble_tracker
     poom_ble_detector
     poom_wifi_detector
+    poom_wifi_observer
+    poom_wifi_csi
     poom_drone
     poom_edge_impulse
     poom_http_load_test
@@ -154,6 +158,7 @@ set(COMPONENTS ${MODULES})
 
 set(POOM_MODULE_DIRS
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_scan
+    ${CMAKE_SOURCE_DIR}/modules/poom_findmy_beep
     ${CMAKE_SOURCE_DIR}/modules/poom_boot_policy
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_gatt_client
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_gatt_dynamic
@@ -179,9 +184,13 @@ set(POOM_MODULE_DIRS
     ${CMAKE_SOURCE_DIR}/modules/poom_uart_sniffer
     ${CMAKE_SOURCE_DIR}/modules/poom_wifi_attacks
     ${CMAKE_SOURCE_DIR}/modules/poom_wifi_ctrl
+    ${CMAKE_SOURCE_DIR}/modules/poom_wifi_observer
+    ${CMAKE_SOURCE_DIR}/modules/poom_wifi_csi
     ${CMAKE_SOURCE_DIR}/modules/poom_wifi_mac
     ${CMAKE_SOURCE_DIR}/modules/poom_wifi_scanner
     ${CMAKE_SOURCE_DIR}/modules/poom_pcap
+    ${CMAKE_SOURCE_DIR}/modules/poom_security_audit
+    ${CMAKE_SOURCE_DIR}/modules/poom_net_audit
 # zigbee jonathan
 #    ${CMAKE_SOURCE_DIR}/modules/open_thread
 # -----------------------------------
@@ -208,6 +217,7 @@ set(POOM_APPLICATION_DIRS
     ${CMAKE_SOURCE_DIR}/applications/poom_breakout
     ${CMAKE_SOURCE_DIR}/applications/poom_menu
     ${CMAKE_SOURCE_DIR}/applications/poom_nfc
+    ${CMAKE_SOURCE_DIR}/applications/poom_nfc_dict
     ${CMAKE_SOURCE_DIR}/applications/poom_picopass
     ${CMAKE_SOURCE_DIR}/applications/poom_motion_midi
     ${CMAKE_SOURCE_DIR}/applications/poom_ble_hid

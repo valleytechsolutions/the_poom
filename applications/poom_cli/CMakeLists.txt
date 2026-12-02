@@ -14,6 +14,7 @@ set(cli_requires
     ir
     nvs_flash
     poom_nfc
+    poom_nfc_dict
     poom_secrets_store
     poom_pcap
     poom_http_load_test
@@ -30,6 +31,7 @@ set(cli_requires
     poom_wifi_deauth
     poom_wifi_deauth_detector
     poom_wifi_karma
+    poom_wifi_attacks
     poom_wifi_scanner
     poom_sniffer_device
     poom_wifi_spam

@@ -35,6 +35,9 @@
 #include "menu_cli_ot.h"
 #endif
 #include "menu_cli_web.h"
+#include "menu_handshake_crack.h"
+#include "menu_security_audit.h"
+#include "menu_handshake_vault.h"
 #include "menu_control_music.h"
 #include "menu_deauth.h"
 #include "menu_deauth_detector.h"
@@ -69,12 +72,18 @@
 #include "menu_spectrum.h"
 #include "menu_device_inspector.h"
 #include "menu_wifi_guard.h"
+#include "menu_wifi_csi.h"
+#include "menu_wifi_action.h"
+#include "menu_findmy_beep.h"
+#include "menu_wardrive_node.h"
 #include "menu_sd_browser.h"
 #include "menu_sniffer_rt.h"
 #include "menu_sniffer_device.h"
 #include "menu_ssid_spam.h"
 #include "menu_tone.h"
 #include "menu_tv_off.h"
+#include "menu_ir_identify.h"
+#include "menu_remote_suite.h"
 #include "menu_wifi_detector.h"
 #include "poom_breakout.h"
 
@@ -84,11 +93,14 @@
 #include "esp_system.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "soc/soc_caps.h"
 #include "driver/gpio.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "sd_card.h"
+
+#define MENU_BUTTON_PRESS_DOWN 0U
 
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK 4
@@ -152,6 +164,7 @@ typedef struct
 static TaskHandle_t s_menu_task = NULL;
 static bool s_detached = false;
 static bool s_input_subscribed = false;
+static bool s_ignore_exit_b_click;
 
 static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 
@@ -305,7 +318,6 @@ static void detach_menu_(void)
  */
 static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
 {
-    (void)msg;
     (void)user;
 
     if (!s_detached)
@@ -313,6 +325,10 @@ static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
 
+    /* These IR apps handle B on press-down. Its click can arrive after resume. */
+    s_ignore_exit_b_click = msg && msg->len == 1 &&
+                            (((const uint8_t*)msg->data)[0] == MENU_IR_IDENTIFY_RESUME_TOKEN ||
+                             ((const uint8_t*)msg->data)[0] == MENU_REMOTE_SUITE_RESUME_TOKEN);
     s_detached = false;
     if (!s_input_subscribed)
     {
@@ -440,6 +456,26 @@ static void action_deauth_(void)
     app_deauth();
 }
 
+static void action_wifi_(poom_wifi_action_t action)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_wifi_action_show(action);
+}
+static void action_bad_msg_(void) { action_wifi_(POOM_WIFI_ACTION_BAD_MSG); }
+static void action_assoc_sleep_(void) { action_wifi_(POOM_WIFI_ACTION_ASSOC_SLEEP); }
+static void action_quiet_time_(void) { action_wifi_(POOM_WIFI_ACTION_QUIET); }
+static void action_channel_switch_(void) { action_wifi_(POOM_WIFI_ACTION_CHANNEL_SWITCH); }
+static void action_sae_commit_(void) { action_wifi_(POOM_WIFI_ACTION_SAE_COMMIT); }
+static void action_probe_flood_(void) { action_wifi_(POOM_WIFI_ACTION_PROBE_REQUEST); }
+static void action_ap_clone_spam_(void) { action_wifi_(POOM_WIFI_ACTION_AP_CLONE); }
+static void action_findmy_beep_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_findmy_beep_show();
+}
+
 /**
  * @brief Internal helper for `action_deauth_detector`.
  *
@@ -538,6 +574,13 @@ static void action_wifi_detector_(void)
     menu_wifi_detector_show();
 }
 
+static void action_handshake_vault_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_handshake_vault_show();
+}
+
 static void action_poomgotchi_(void)
 {
     detach_menu_();
@@ -567,6 +610,18 @@ static void action_sniffer_rt_(void)
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_sniffer_rt_show();
+}
+
+/**
+ * @brief Internal helper for `action_security_audit`.
+ *
+ * @return void
+ */
+static void action_security_audit_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_security_audit_show();
 }
 
 /**
@@ -748,9 +803,16 @@ static void power_off_enter_deep_sleep_(void)
         (void)sd_card_unmount();
     }
 
-    if ((gpio_config(&wake_cfg) != ESP_OK) ||
-        (esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL) != ESP_OK) ||
-        (esp_deep_sleep_enable_gpio_wakeup(wake_mask, ESP_GPIO_WAKEUP_GPIO_LOW) != ESP_OK))
+    const bool wake_ok =
+        (gpio_config(&wake_cfg) == ESP_OK) &&
+        (esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL) == ESP_OK) &&
+#if SOC_GPIO_SUPPORT_HP_PERIPH_PD_SLEEP_WAKEUP
+        (esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(wake_mask, ESP_GPIO_WAKEUP_GPIO_LOW) == ESP_OK);
+#else
+        /* The POOM release SDK snapshot predates the API rename. */
+        (esp_deep_sleep_enable_gpio_wakeup(wake_mask, ESP_GPIO_WAKEUP_GPIO_LOW) == ESP_OK);
+#endif
+    if (!wake_ok)
     {
         /* Re-enable the screen so a configuration failure is visible. */
         poom_arduboy_set_display_enabled(true);
@@ -914,6 +976,20 @@ static void action_ir_universal_(void)
     menu_ir_universal_show();
 }
 
+static void action_remote_suite_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_remote_suite_show();
+}
+
+static void action_ir_identify_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_ir_identify_show();
+}
+
 /**
  * @brief Internal helper for `action_tv_off`.
  *
@@ -1018,6 +1094,30 @@ static void action_wifi_guard_(void)
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_wifi_guard_show();
+}
+
+static void action_wifi_recon_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_wifi_recon_show();
+}
+
+#if CONFIG_IDF_TARGET_ESP32C5 && CONFIG_ESP_WIFI_CSI_ENABLED
+static void action_wifi_csi_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_wifi_csi_show();
+}
+#endif
+
+/** Opens the ESP-NOW wardriving node for a Biscuit or JCMK core. */
+static void action_wardrive_node_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_wardrive_node_show();
 }
 
 /**
@@ -1131,6 +1231,13 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"OPENTHREAD CLI", action_cli_ot_},
 #endif
     {"DEAUTH", action_deauth_},
+    {"BAD MSG", action_bad_msg_},
+    {"ASSOC SLEEP", action_assoc_sleep_},
+    {"QUIET TIME", action_quiet_time_},
+    {"CHANNEL SWITCH", action_channel_switch_},
+    {"SAE COMMIT FLOOD", action_sae_commit_},
+    {"PROBE REQUEST FLOOD", action_probe_flood_},
+    {"AP CLONE SPAM", action_ap_clone_spam_},
     {"DEAUTH DET", action_deauth_detector_},
     {"FOX HUNT", action_fox_hunt_},
     {"KARMA", action_karma_},
@@ -1139,7 +1246,9 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"CAPTIVE PORTAL", action_captive_},
     {"TV OFF", action_tv_off_},
     {"BLE DETECT", action_ble_detector_},
+    {"FIND MY BEEP", action_findmy_beep_},
     {"WIFI DETECT", action_wifi_detector_},
+    {"HANDSHAKE VAULT", action_handshake_vault_},
     {"POOMGOTCHI", action_poomgotchi_},
     {"SNIFFER", action_pcap_snf_},
     {"SNNIFER RT", action_sniffer_rt_},
@@ -1147,7 +1256,13 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"SPECTRUM", action_spectrum_},
     {"DEVICE INSPECTOR", action_device_inspector_},
     {"WIFI GUARD", action_wifi_guard_},
+    {"WIFI RECON", action_wifi_recon_},
+#if CONFIG_IDF_TARGET_ESP32C5 && CONFIG_ESP_WIFI_CSI_ENABLED
+    {"CSI RF MOTION", action_wifi_csi_},
+#endif
+    {"WARDRIVING NODE", action_wardrive_node_},
     {"SCAN NET", action_arp_},
+    {"SECURITY AUDIT", action_security_audit_},
 
 #if CONFIG_ZB_ENABLED
     {"CLI ZIGBEE", action_cli_zigbee_},
@@ -1164,6 +1279,8 @@ static const poom_menu_item_t s_apps_zen[] = {
     {"NFC", action_nfc_},
     {"PICOPASS", action_picopass_},
     {"IR UNIV", action_ir_universal_},
+    {"IR DISCOVERY", action_ir_identify_},
+    {"REMOTE SUITE", action_remote_suite_},
     {"POOM WEB", action_cli_web_},
 };
 
@@ -1213,7 +1330,7 @@ static const poom_menu_submenu_t s_submenus[] = {
 };
 
 /* Persist independent permutations, never application data or targets. */
-#define MENU_MAX_ITEMS 32
+#define MENU_MAX_ITEMS 48
 #define MENU_ORDER_MODES 5
 static uint8_t s_order[MENU_ORDER_MODES][MENU_MAX_ITEMS];
 static bool s_reordering = false;
@@ -1227,13 +1344,13 @@ static void menu_order_defaults_(uint8_t mode)
 }
 static bool menu_order_valid_(uint8_t mode)
 {
-    uint32_t seen = 0;
+    uint64_t seen = 0;
     const uint8_t n = s_submenus[mode].count;
     if (n > MENU_MAX_ITEMS) return false;
     for (uint8_t i = 0; i < n; ++i) {
         uint8_t v = s_order[mode][i];
-        if (v >= n || (seen & (1UL << v))) return false;
-        seen |= 1UL << v;
+        if (v >= n || (seen & (1ULL << v))) return false;
+        seen |= 1ULL << v;
     }
     return true;
 }
@@ -1734,6 +1851,19 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
 
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
+
+    if (s_ignore_exit_b_click && ev.button == BUTTON_B)
+    {
+        if (ev.event == MENU_BUTTON_PRESS_DOWN)
+        {
+            s_ignore_exit_b_click = false;
+        }
+        else if (ev.event == BUTTON_SINGLE_CLICK)
+        {
+            s_ignore_exit_b_click = false;
+            return;
+        }
+    }
 
     if (ev.event != BUTTON_SINGLE_CLICK)
     {

@@ -2,6 +2,10 @@
 // Copyright (c) 2026 THE POOM
 
 #include "menu_nfc.h"
+#include "menu_nfc_keys.h"
+#include "menu_nfc_dict_ui.h"
+#include "menu_nfc_magic.h"
+#include "menu_nfc_nfcv.h"
 
 #include <errno.h>
 #include <ctype.h>
@@ -27,6 +31,7 @@
 #include "input_events.h"
 #include "poom_sbus.h"
 
+#include "poom_nfc_dict.h"
 #include "poom_nfc_dump.h"
 #include "poom_nfc_card_ident.h"
 #include "poom_nfc_controller.h"
@@ -143,6 +148,10 @@ typedef enum
     MENU_NFC_OPT_AMIIBO,
     MENU_NFC_OPT_EMULATE,
     MENU_NFC_OPT_RESTORE,
+    MENU_NFC_OPT_KEYS,
+    MENU_NFC_OPT_MAGIC,
+    MENU_NFC_OPT_NFCV,
+    MENU_NFC_OPT_DICT,
     MENU_NFC_OPT_STORAGE,
     MENU_NFC_OPT_COUNT,
 } menu_nfc_opt_t;
@@ -169,6 +178,7 @@ typedef enum
     MENU_NFC_STATE_RESTORE_SD_LIST,
     MENU_NFC_STATE_RESTORE_MODE,
     MENU_NFC_STATE_STORAGE_LIST,
+    MENU_NFC_STATE_STORAGE_DETAIL,
     MENU_NFC_STATE_STORAGE_CONFIRM_DEL,
     MENU_NFC_STATE_STORAGE_CONFIRM_CLEAR,
     MENU_NFC_STATE_INFO,
@@ -182,6 +192,10 @@ static const char* menu_nfc_main_option_label_(menu_nfc_opt_t option)
         case MENU_NFC_OPT_AMIIBO: return "AMIIBO";
         case MENU_NFC_OPT_EMULATE: return "EMULATE";
         case MENU_NFC_OPT_RESTORE: return "RESTORE MFC";
+        case MENU_NFC_OPT_KEYS: return "KEYS";
+        case MENU_NFC_OPT_MAGIC: return "MAGIC";
+        case MENU_NFC_OPT_NFCV: return "NFC-V";
+        case MENU_NFC_OPT_DICT: return "DICT";
         case MENU_NFC_OPT_STORAGE: return "STORAGE";
         default: return "";
     }
@@ -197,6 +211,8 @@ static bool s_menu_nfc_mifare_read_requested = false;
 static volatile bool s_menu_nfc_t2t_read_active = false;
 static bool s_menu_nfc_t2t_read_requested = false;
 static bool s_menu_nfc_restore_requested = false;
+static void (*s_menu_nfc_pending_launch)(void) = NULL; /* scene to hand off to  */
+static bool s_menu_nfc_suppress_resume = false; /* skip ZEN resume on handoff  */
 static TaskHandle_t s_menu_nfc_ui_task = NULL;
 static char s_menu_nfc_sbus_user[] = "menu_nfc";
 static bool s_menu_nfc_input_dirty = false;
@@ -859,7 +875,7 @@ static void menu_nfc_emv_format_aid_(const uint8_t* aid, size_t aid_len, char* o
 
     if(strlen(full) < out_len)
     {
-        (void)snprintf(out, out_len, "%s", full);
+        (void)strlcpy(out, full, out_len);
         return;
     }
 
@@ -1872,7 +1888,17 @@ static void menu_nfc_draw_main_(void)
 {
     menu_nfc_draw_frame_("NFC");
 
-    const int first = ((int)s_opt >= 4) ? 1 : 0;
+    /* Scroll the 4-row window so the selected option is always visible,
+     * clamped to the option count (works for any number of options). */
+    int first = ((int)s_opt >= 3) ? ((int)s_opt - 3) : 0;
+    if (first > (int)MENU_NFC_OPT_COUNT - 4)
+    {
+        first = (int)MENU_NFC_OPT_COUNT - 4;
+    }
+    if (first < 0)
+    {
+        first = 0;
+    }
     for (int visible = 0; visible < 4; visible++)
     {
         const int row = first + visible;
@@ -2117,6 +2143,281 @@ static void menu_nfc_scan_actions_rebuild_(void)
  *
  * @return void
  */
+/* NFC Forum RTD URI identifier-code abbreviations (NFCForum-TS-RTD_URI_1.0). */
+static const char* const k_menu_nfc_ndef_uri_prefix[] = {
+    "", "http://www.", "https://www.", "http://", "https://", "tel:",
+    "mailto:", "ftp://anonymous:anonymous@", "ftp://ftp.", "ftps://",
+    "sftp://", "smb://", "nfs://", "ftp://", "dav://", "news:", "telnet://",
+    "imap:", "rtsp://", "urn:", "pop:", "sip:", "sips:", "tftp:", "btspp://",
+    "btl2cap://", "btgoep://", "tcpobex://", "irdaobex://", "file://",
+    "urn:epc:id:", "urn:epc:tag:", "urn:epc:pat:", "urn:epc:raw:", "urn:epc:",
+    "urn:nfc:",
+};
+
+/* Fetch one byte of the T2T user-memory stream (NULL/length safe). */
+static uint8_t menu_nfc_ndef_byte_(const poom_nfc_dump_t* dump,
+                                   uint16_t start_page,
+                                   uint32_t off,
+                                   uint32_t total,
+                                   bool* ok)
+{
+    const uint32_t page = (uint32_t)start_page + (off / POOM_NFC_DUMP_PAGE_SIZE);
+    const uint8_t idx = (uint8_t)(off % POOM_NFC_DUMP_PAGE_SIZE);
+    if((off >= total) || (page >= dump->pages_read))
+    {
+        *ok = false;
+        return 0U;
+    }
+    *ok = true;
+    return dump->pages[page][idx];
+}
+
+/* Append `text` to the scan-info view, wrapping onto continuation lines so a
+ * long URI / text record stays readable on the 128x64 display. The first line
+ * carries `prefix`; continuations are indented by two spaces. */
+static void menu_nfc_ndef_add_wrapped_(const char* prefix, const char* text)
+{
+    char line[22];
+    const size_t first_room = (sizeof(line) - 1U) - strlen(prefix);
+    size_t pos = 0U;
+    const size_t len = strlen(text);
+
+    (void)snprintf(line, sizeof(line), "%s%.*s", prefix,
+                   (int)first_room, text);
+    menu_nfc_scan_info_add_(line);
+    pos += (len < first_room) ? len : first_room;
+
+    while(pos < len)
+    {
+        (void)snprintf(line, sizeof(line), "  %.*s",
+                       (int)(sizeof(line) - 3U), &text[pos]);
+        menu_nfc_scan_info_add_(line);
+        pos += (sizeof(line) - 3U);
+    }
+}
+
+/* Parse the NDEF message out of a Type-2 dump and append its records to the
+ * scan-info detail view. Original implementation of the NFC Forum TLV + record
+ * framing (NFCForum-TS-Type-2-Tag + NDEF 1.0); reads already-captured bytes
+ * only, so it adds no RF traffic. */
+static void menu_nfc_ndef_append_records_(const poom_nfc_dump_t* dump)
+{
+    if((dump == NULL) || (dump->read_mode != POOM_NFC_DUMP_READ_FULL))
+    {
+        return;
+    }
+
+    const uint16_t start_page =
+        (dump->user_mem_start_page > 0U) ? dump->user_mem_start_page : 4U;
+    if(dump->pages_read <= start_page)
+    {
+        return;
+    }
+
+    const uint32_t total =
+        (uint32_t)(dump->pages_read - start_page) * POOM_NFC_DUMP_PAGE_SIZE;
+    uint32_t off = 0U;
+    bool ok = false;
+
+    /* Walk the TLV blocks to find the NDEF-message TLV (type 0x03). */
+    uint32_t msg_off = 0U;
+    uint32_t msg_len = 0U;
+    bool found = false;
+    while(off < total)
+    {
+        const uint8_t t = menu_nfc_ndef_byte_(dump, start_page, off++, total, &ok);
+        if(!ok)
+        {
+            break;
+        }
+        if(t == 0x00U)
+        {
+            continue; /* NULL TLV */
+        }
+        if(t == 0xFEU)
+        {
+            break; /* Terminator TLV */
+        }
+
+        /* Length field: 1 byte, or 0xFF + 2-byte big-endian. */
+        uint32_t len = menu_nfc_ndef_byte_(dump, start_page, off++, total, &ok);
+        if(!ok)
+        {
+            break;
+        }
+        if(len == 0xFFU)
+        {
+            const uint8_t hi = menu_nfc_ndef_byte_(dump, start_page, off++, total, &ok);
+            const uint8_t lo = menu_nfc_ndef_byte_(dump, start_page, off++, total, &ok);
+            if(!ok)
+            {
+                break;
+            }
+            len = ((uint32_t)hi << 8) | (uint32_t)lo;
+        }
+
+        if(t == 0x03U)
+        {
+            msg_off = off;
+            msg_len = len;
+            found = true;
+            break;
+        }
+        off += len; /* Skip lock / memory-control / proprietary TLVs. */
+    }
+
+    if(!found || (msg_len == 0U))
+    {
+        return;
+    }
+
+    /* Walk the records inside the NDEF message. */
+    const uint32_t msg_end =
+        ((msg_off + msg_len) <= total) ? (msg_off + msg_len) : total;
+    uint32_t r = msg_off;
+    uint8_t rec_index = 0U;
+    char head[22];
+
+    while((r < msg_end) && (rec_index < 8U))
+    {
+        const uint8_t hdr = menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+        if(!ok)
+        {
+            break;
+        }
+        const bool sr = (hdr & 0x10U) != 0U;      /* short record */
+        const bool il = (hdr & 0x08U) != 0U;      /* ID length present */
+        const uint8_t tnf = (uint8_t)(hdr & 0x07U);
+
+        const uint8_t type_len = menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+        if(!ok)
+        {
+            break;
+        }
+
+        uint32_t payload_len = 0U;
+        if(sr)
+        {
+            payload_len = menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+        }
+        else
+        {
+            for(uint8_t i = 0U; i < 4U; i++)
+            {
+                payload_len = (payload_len << 8) |
+                              menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+            }
+        }
+        if(!ok)
+        {
+            break;
+        }
+
+        uint8_t id_len = 0U;
+        if(il)
+        {
+            id_len = menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+            if(!ok)
+            {
+                break;
+            }
+        }
+
+        /* Read the type field (short, ASCII). */
+        char type_str[8];
+        uint8_t tcopy = 0U;
+        for(uint8_t i = 0U; i < type_len; i++)
+        {
+            const uint8_t b = menu_nfc_ndef_byte_(dump, start_page, r++, msg_end, &ok);
+            if(!ok)
+            {
+                break;
+            }
+            if(tcopy < (sizeof(type_str) - 1U))
+            {
+                type_str[tcopy++] = (char)b;
+            }
+        }
+        type_str[tcopy] = '\0';
+        r += id_len; /* Skip the ID field. */
+
+        const uint32_t payload_off = r;
+        const uint32_t payload_end =
+            ((payload_off + payload_len) <= msg_end) ? (payload_off + payload_len)
+                                                     : msg_end;
+
+        rec_index++;
+
+        if((tnf == 0x01U) && (tcopy == 1U) && (type_str[0] == 'U'))
+        {
+            /* URI record: first payload byte is the prefix identifier code. */
+            const uint8_t code =
+                menu_nfc_ndef_byte_(dump, start_page, payload_off, msg_end, &ok);
+            char uri[48];
+            size_t n = 0U;
+            if(ok && (code < (sizeof(k_menu_nfc_ndef_uri_prefix) /
+                              sizeof(k_menu_nfc_ndef_uri_prefix[0]))))
+            {
+                const char* pfx = k_menu_nfc_ndef_uri_prefix[code];
+                while((pfx[n] != '\0') && (n < (sizeof(uri) - 1U)))
+                {
+                    uri[n] = pfx[n];
+                    n++;
+                }
+            }
+            for(uint32_t p = payload_off + 1U; (p < payload_end) &&
+                                               (n < (sizeof(uri) - 1U)); p++)
+            {
+                const uint8_t b = menu_nfc_ndef_byte_(dump, start_page, p, msg_end, &ok);
+                uri[n++] = (ok && (b >= 0x20U) && (b < 0x7FU)) ? (char)b : '?';
+            }
+            uri[n] = '\0';
+            (void)snprintf(head, sizeof(head), "%u URI:", (unsigned)rec_index);
+            menu_nfc_ndef_add_wrapped_(head, uri);
+        }
+        else if((tnf == 0x01U) && (tcopy == 1U) && (type_str[0] == 'T'))
+        {
+            /* Text record: status byte holds the language-code length. */
+            const uint8_t status =
+                menu_nfc_ndef_byte_(dump, start_page, payload_off, msg_end, &ok);
+            const uint8_t lang_len = (uint8_t)(status & 0x3FU);
+            char txt[48];
+            size_t n = 0U;
+            for(uint32_t p = payload_off + 1U + lang_len; (p < payload_end) &&
+                                                          (n < (sizeof(txt) - 1U)); p++)
+            {
+                const uint8_t b = menu_nfc_ndef_byte_(dump, start_page, p, msg_end, &ok);
+                txt[n++] = (ok && (b >= 0x20U) && (b < 0x7FU)) ? (char)b : '?';
+            }
+            txt[n] = '\0';
+            (void)snprintf(head, sizeof(head), "%u Txt:", (unsigned)rec_index);
+            menu_nfc_ndef_add_wrapped_(head, txt);
+        }
+        else if(tnf == 0x02U)
+        {
+            (void)snprintf(head, sizeof(head), "%u MIME:", (unsigned)rec_index);
+            menu_nfc_ndef_add_wrapped_(head, type_str);
+        }
+        else if(tnf == 0x04U)
+        {
+            (void)snprintf(head, sizeof(head), "%u Ext:", (unsigned)rec_index);
+            menu_nfc_ndef_add_wrapped_(head, type_str);
+        }
+        else
+        {
+            (void)snprintf(head, sizeof(head), "%u Rec TNF%u %s",
+                           (unsigned)rec_index, (unsigned)tnf, type_str);
+            menu_nfc_scan_info_add_(head);
+        }
+
+        r = payload_end;
+        if((hdr & 0x40U) != 0U)
+        {
+            break; /* Message End flag. */
+        }
+    }
+}
+
 static void menu_nfc_prepare_t2t_scan_view_(void)
 {
     char uid_compact[22];
@@ -2164,6 +2465,10 @@ static void menu_nfc_prepare_t2t_scan_view_(void)
     menu_nfc_scan_info_add_(line);
     (void)snprintf(line, sizeof(line), "NDEF:%s", s_scan_ndef_known ? (s_scan_has_ndef ? "YES" : "NO") : "UNK");
     menu_nfc_scan_info_add_(line);
+    if(s_scan_ndef_known && s_scan_has_ndef)
+    {
+        menu_nfc_ndef_append_records_(&s_scan_dump);
+    }
     if(has_user_bytes && has_total_bytes)
     {
         (void)snprintf(line, sizeof(line), "Mem:%u/%u", (unsigned)user_bytes, (unsigned)total_bytes);
@@ -2410,13 +2715,16 @@ static void menu_nfc_prepare_generic_scan_view_(void)
                    uid_compact);
     if(has_user_bytes && has_total_bytes)
     {
-        (void)snprintf(s_scan_meta->summary_lines[2],
-                       sizeof(s_scan_meta->summary_lines[2]),
+        char summary[24];
+        (void)snprintf(summary,
+                       sizeof(summary),
                        "R:%s N:%s %u/%u",
                        menu_nfc_scan_mode_str_(&s_scan_dump),
                        s_scan_ndef_known ? (s_scan_has_ndef ? "Y" : "N") : "U",
                        (unsigned)user_bytes,
                        (unsigned)total_bytes);
+        (void)strlcpy(s_scan_meta->summary_lines[2], summary,
+                      sizeof(s_scan_meta->summary_lines[2]));
     }
     else
     {
@@ -2482,6 +2790,14 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
     menu_nfc_draw_busy_progress_("READING MIFARE", "Unlocking...", 2U, 2U);
     (void)poom_mifare_classic_discover_default_keys_cancelable(
         true, menu_nfc_mifare_cancel_requested_, NULL);
+    /* Also try a user dictionary loaded from the SD card (if any). The
+     * built-ins were already tried above, so only the SD keys are added. */
+    if(poom_nfc_dict_count(poom_nfc_dict_active()) > 0U)
+    {
+        (void)poom_nfc_dict_attack_run(poom_nfc_dict_active(), true, false,
+                                       menu_nfc_mifare_cancel_requested_, NULL,
+                                       NULL);
+    }
     if(s_menu_nfc_scan_cancel_requested || !s_menu_nfc_active ||
        s_menu_nfc_exit_requested)
     {
@@ -4257,10 +4573,65 @@ static void menu_nfc_draw_storage_list_(void)
     }
 
     poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:DEL R:CLR"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    (void)poom_arduboy_print(F("A:DEL R:CLR L:INFO"));
 
+    poom_arduboy_display();
+}
+
+/**
+ * @brief Detail view for the selected saved card: full UID + type + SAK.
+ *
+ * @return void
+ */
+static void menu_nfc_draw_storage_detail_(void)
+{
+    const int count = (int)s_store_cache.count;
+    if (count == 0)
+    {
+        s_state = MENU_NFC_STATE_STORAGE_LIST;
+        return;
+    }
+    if (s_store_selected < 0)
+    {
+        s_store_selected = 0;
+    }
+    if (s_store_selected > (count - 1))
+    {
+        s_store_selected = count - 1;
+    }
+    const poom_nfc_card_id_t *id = &s_store_cache.cards[s_store_selected];
+
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+    poom_arduboy_set_cursor(2, 2);
+    (void)poom_arduboy_print(F("CARD DETAIL"));
+    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
+
+    char line[40];
+    (void)snprintf(line, sizeof(line), "Type: %.14s",
+                   nfc_ident_card_type_to_str(id->type));
+    poom_arduboy_set_cursor(2, 16);
+    (void)poom_arduboy_print(line);
+
+    (void)snprintf(line, sizeof(line), "Card %d/%d  SAK:%02X",
+                   s_store_selected + 1, count, (unsigned)id->sak);
+    poom_arduboy_set_cursor(2, 26);
+    (void)poom_arduboy_print(line);
+
+    char uid[POOM_NFC_CARD_UID_MAX * 2U + 1U];
+    menu_nfc_format_uid_hex_(id, uid, sizeof(uid));
+    (void)snprintf(line, sizeof(line), "UID:%.17s", uid);
+    poom_arduboy_set_cursor(2, 36);
+    (void)poom_arduboy_print(line);
+    if (strlen(uid) > 17U)
+    {
+        (void)snprintf(line, sizeof(line), "    %.21s", uid + 17);
+        poom_arduboy_set_cursor(2, 46);
+        (void)poom_arduboy_print(line);
+    }
+
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(F("U/D:CARD  B:BACK"));
     poom_arduboy_display();
 }
 
@@ -5966,8 +6337,11 @@ static void menu_nfc_exit_(void)
     menu_nfc_scan_meta_release_();
     menu_nfc_amiibo_ctx_release_();
 
-    const uint8_t token = 1U;
-    (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+    if(!s_menu_nfc_suppress_resume)
+    {
+        const uint8_t token = 1U;
+        (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+    }
 }
 
 /**
@@ -6093,6 +6467,10 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             s_state = MENU_NFC_STATE_MAIN;
         }
+        else if (s_state == MENU_NFC_STATE_STORAGE_DETAIL)
+        {
+            s_state = MENU_NFC_STATE_STORAGE_LIST;
+        }
         else
         {
             s_state = MENU_NFC_STATE_MAIN;
@@ -6148,6 +6526,35 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             {
                 menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_MFC_DUMP);
                 s_state = MENU_NFC_STATE_RESTORE_SD_LIST;
+            }
+            else if(s_opt == MENU_NFC_OPT_KEYS)
+            {
+                /* Hand off to the standalone MIFARE key-recovery scene. Tear
+                 * this menu down without re-attaching ZEN; the scene owns the
+                 * display + buttons and returns to ZEN when it exits. */
+                s_menu_nfc_pending_launch = menu_nfc_keys_show;
+                s_menu_nfc_suppress_resume = true;
+                s_menu_nfc_exit_requested = true;
+            }
+            else if(s_opt == MENU_NFC_OPT_MAGIC)
+            {
+                /* Hand off to the gen1a magic-card cloning scene. */
+                s_menu_nfc_pending_launch = menu_nfc_magic_show;
+                s_menu_nfc_suppress_resume = true;
+                s_menu_nfc_exit_requested = true;
+            }
+            else if(s_opt == MENU_NFC_OPT_NFCV)
+            {
+                /* Hand off to the ISO 15693 (NFC-V) reader scene. */
+                s_menu_nfc_pending_launch = menu_nfc_nfcv_show;
+                s_menu_nfc_suppress_resume = true;
+                s_menu_nfc_exit_requested = true;
+            }
+            else if(s_opt == MENU_NFC_OPT_DICT)
+            {
+                s_menu_nfc_pending_launch = menu_nfc_dict_ui_show;
+                s_menu_nfc_suppress_resume = true;
+                s_menu_nfc_exit_requested = true;
             }
             else if (s_opt == MENU_NFC_OPT_STORAGE)
             {
@@ -6499,6 +6906,29 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             s_state = MENU_NFC_STATE_STORAGE_CONFIRM_DEL;
             menu_nfc_request_redraw_();
         }
+        else if (ev.button == BTN_LEFT)
+        {
+            if (s_store_cache.count > 0U)
+            {
+                s_state = MENU_NFC_STATE_STORAGE_DETAIL;
+                menu_nfc_request_redraw_();
+            }
+        }
+        return;
+    }
+
+    if (s_state == MENU_NFC_STATE_STORAGE_DETAIL)
+    {
+        if (ev.button == BTN_UP)
+        {
+            s_store_selected--;
+            menu_nfc_request_redraw_();
+        }
+        else if (ev.button == BTN_DOWN)
+        {
+            s_store_selected++;
+            menu_nfc_request_redraw_();
+        }
         return;
     }
 
@@ -6649,7 +7079,14 @@ static void menu_nfc_ui_task_(void *arg)
     {
         if (s_menu_nfc_exit_requested)
         {
+            void (*launch)(void) = s_menu_nfc_pending_launch;
             menu_nfc_exit_();
+            s_menu_nfc_pending_launch = NULL;
+            s_menu_nfc_suppress_resume = false;
+            if(launch != NULL)
+            {
+                launch();
+            }
             break;
         }
 
@@ -6760,6 +7197,7 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_RESTORE_SD_LIST:      menu_nfc_draw_emulate_sd_list_(); break;
                 case MENU_NFC_STATE_RESTORE_MODE:         menu_nfc_draw_restore_mode_(); break;
                 case MENU_NFC_STATE_STORAGE_LIST:         menu_nfc_draw_storage_list_(); break;
+                case MENU_NFC_STATE_STORAGE_DETAIL:       menu_nfc_draw_storage_detail_(); break;
                 case MENU_NFC_STATE_STORAGE_CONFIRM_DEL:  menu_nfc_draw_confirm_("Delete selected?"); break;
                 case MENU_NFC_STATE_STORAGE_CONFIRM_CLEAR: menu_nfc_draw_confirm_("Clear ALL cards?"); break;
                 case MENU_NFC_STATE_INFO:                 menu_nfc_draw_info_(); break;
@@ -6809,6 +7247,8 @@ void menu_nfc_show(void)
 
     s_menu_nfc_active = true;
     s_menu_nfc_exit_requested = false;
+    s_menu_nfc_pending_launch = NULL;
+    s_menu_nfc_suppress_resume = false;
     s_menu_nfc_scan_requested = false;
     s_menu_nfc_scan_cancel_requested = false;
     s_menu_nfc_mifare_read_requested = false;
