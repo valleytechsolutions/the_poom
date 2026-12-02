@@ -180,7 +180,7 @@ esp_err_t poom_nfc_dict_load_file(const char* filename, poom_nfc_dict_t* dict)
     {
         return ESP_ERR_INVALID_ARG;
     }
-    if(sd_card_is_not_mounted())
+    if(sd_card_is_not_mounted() && (sd_card_mount() != ESP_OK))
     {
         ESP_LOGE(TAG, "SD card not mounted");
         return ESP_FAIL;
@@ -250,7 +250,7 @@ esp_err_t poom_nfc_dict_write_builtin(const char* filename, size_t* out_written)
     {
         *out_written = 0U;
     }
-    if(sd_card_is_not_mounted())
+    if(sd_card_is_not_mounted() && (sd_card_mount() != ESP_OK))
     {
         ESP_LOGE(TAG, "SD card not mounted");
         return ESP_FAIL;
@@ -317,7 +317,7 @@ esp_err_t poom_nfc_dict_save_file(const char* filename,
     {
         return ESP_ERR_INVALID_ARG;
     }
-    if(sd_card_is_not_mounted())
+    if(sd_card_is_not_mounted() && (sd_card_mount() != ESP_OK))
     {
         ESP_LOGE(TAG, "SD card not mounted");
         return ESP_FAIL;
@@ -381,7 +381,7 @@ esp_err_t poom_nfc_dict_list_files(poom_nfc_dict_list_cb_t cb, void* user_ctx)
     DIR* dir;
     struct dirent* ent;
 
-    if(sd_card_is_not_mounted())
+    if(sd_card_is_not_mounted() && (sd_card_mount() != ESP_OK))
     {
         return ESP_FAIL;
     }
