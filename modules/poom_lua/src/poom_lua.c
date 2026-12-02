@@ -22,7 +22,8 @@
 void poom_lua_bindings_register(lua_State* L);
 void poom_lua_bindings_cleanup(void);
 
-#define POOM_LUA_TASK_STACK_WORDS (8192U) /* ~32KB */
+/* Bytes on ESP-IDF. Deep Lua recursion (parser + C calls) needs the headroom. */
+#define POOM_LUA_TASK_STACK_WORDS (16384U)
 #define POOM_LUA_TASK_PRIO (3U)
 #define POOM_LUA_ERR_MAX (192U)
 #define POOM_LUA_BTN_QUEUE_LEN (12U)
@@ -73,16 +74,17 @@ static void poom_lua_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
         s_lua_stop_requested = true;
     }
 
-    if(s_lua_button_q == NULL)
+    QueueHandle_t q = s_lua_button_q;
+    if(q == NULL)
     {
         return;
     }
 
-    if(xQueueSend(s_lua_button_q, &ev, 0) != pdTRUE)
+    if(xQueueSend(q, &ev, 0) != pdTRUE)
     {
         poom_lua_button_event_t dropped;
-        (void)xQueueReceive(s_lua_button_q, &dropped, 0);
-        (void)xQueueSend(s_lua_button_q, &ev, 0);
+        (void)xQueueReceive(q, &dropped, 0);
+        (void)xQueueSend(q, &ev, 0);
     }
 }
 
@@ -292,6 +294,11 @@ static void poom_lua_task_(void* arg)
     s_lua_running = false;
     s_lua_task = NULL;
     vTaskDelete(NULL);
+}
+
+bool poom_lua_stop_requested(void)
+{
+    return s_lua_stop_requested;
 }
 
 bool poom_lua_is_running(void)

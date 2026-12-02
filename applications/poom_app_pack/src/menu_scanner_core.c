@@ -704,17 +704,19 @@ static void menu_scanner_exit_(void)
         }
     }
 
+    /* Unsubscribe first (waits for any in-flight callback) so no callback can
+     * use the queue after it is deleted. */
+    if(s_scanner_buttons_subscribed)
+    {
+        (void)poom_sbus_unsubscribe_cb("input/button", menu_scanner_button_cb_, s_scanner_sbus_user);
+        s_scanner_buttons_subscribed = false;
+    }
+
     if(s_scanner_btn_q != NULL)
     {
         QueueHandle_t q = s_scanner_btn_q;
         s_scanner_btn_q = NULL;
         vQueueDelete(q);
-    }
-
-    if(s_scanner_buttons_subscribed)
-    {
-        (void)poom_sbus_unsubscribe_cb("input/button", menu_scanner_button_cb_, s_scanner_sbus_user);
-        s_scanner_buttons_subscribed = false;
     }
 
     const uint8_t token = 1;

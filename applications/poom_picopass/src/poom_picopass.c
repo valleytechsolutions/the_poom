@@ -248,10 +248,14 @@ static PoomPicopassStatus pp_try_one(PoomPicopassDump* out, const uint8_t* key,
 // ErrReadCheck on a comms failure worth aborting for, or ErrAuth if none match.
 static PoomPicopassStatus pp_try_dict(
     PoomPicopassDump* out, const uint8_t keys[][POOM_PICOPASS_BLOCK_LEN],
-    size_t count, bool elite)
+    size_t count, bool elite, PoomPicopassCancelFn cancel, void* cancel_ctx)
 {
     for(size_t i = 0; i < count; i++)
     {
+        if((cancel != NULL) && cancel(cancel_ctx))
+        {
+            return PoomPicopassErrCancelled;
+        }
         PoomPicopassStatus st = pp_try_one(out, keys[i], elite);
         if(st != PoomPicopassErrAuth)
         {
@@ -277,12 +281,18 @@ static uint8_t pp_elite_next_byte(uint32_t* seed)
 
 // Try the LCG-generated elite keys (elite diversification). Returns like
 // pp_try_dict.
-static PoomPicopassStatus pp_try_elite_prng(PoomPicopassDump* out)
+static PoomPicopassStatus pp_try_elite_prng(PoomPicopassDump* out,
+                                            PoomPicopassCancelFn cancel,
+                                            void* cancel_ctx)
 {
     uint32_t seed = POOM_PICOPASS_ELITE_PRNG_SEED;
     uint8_t key[POOM_PICOPASS_BLOCK_LEN];
     for(size_t i = 0; i < POOM_PICOPASS_ELITE_PRNG_COUNT; i++)
     {
+        if((cancel != NULL) && cancel(cancel_ctx))
+        {
+            return PoomPicopassErrCancelled;
+        }
         if(i == 0)
         {
             // First key: fill the whole window from the byte stream.
@@ -308,6 +318,13 @@ static PoomPicopassStatus pp_try_elite_prng(PoomPicopassDump* out)
 
 PoomPicopassStatus poom_picopass_read(PoomPicopassDump* out)
 {
+    return poom_picopass_read_cancellable(out, NULL, NULL);
+}
+
+PoomPicopassStatus poom_picopass_read_cancellable(PoomPicopassDump* out,
+                                                  PoomPicopassCancelFn cancel,
+                                                  void* cancel_ctx)
+{
     memset(out, 0, sizeof(*out));
 
     PoomPicopassStatus st = pp_select_and_preauth(out);
@@ -328,20 +345,22 @@ PoomPicopassStatus poom_picopass_read(PoomPicopassDump* out)
     }
 
     st = pp_try_dict(out, poom_picopass_standard_keys,
-                     POOM_PICOPASS_STANDARD_KEY_COUNT, /*elite=*/false);
+                     POOM_PICOPASS_STANDARD_KEY_COUNT, /*elite=*/false,
+                     cancel, cancel_ctx);
     if(st != PoomPicopassErrAuth)
     {
         return st;
     }
 
     st = pp_try_dict(out, poom_picopass_elite_keys,
-                     POOM_PICOPASS_ELITE_KEY_COUNT, /*elite=*/true);
+                     POOM_PICOPASS_ELITE_KEY_COUNT, /*elite=*/true,
+                     cancel, cancel_ctx);
     if(st != PoomPicopassErrAuth)
     {
         return st;
     }
 
-    return pp_try_elite_prng(out);
+    return pp_try_elite_prng(out, cancel, cancel_ctx);
 }
 
 static int hexline(char* p, int n, const char* label, const uint8_t* b)

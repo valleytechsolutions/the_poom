@@ -13,6 +13,8 @@
 #include "input_events.h"
 #include "poom_ble_keyboard.h"
 #include "poom_sbus.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -42,6 +44,7 @@ static char s_menu_control_music_last_action[12] = "-";
 
 static void menu_control_music_draw_(void);
 static void menu_control_music_exit_(void);
+static void menu_control_music_request_exit_(void);
 static void menu_control_music_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx);
 
 /**
@@ -182,6 +185,37 @@ static void menu_control_music_exit_(void)
     (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
 }
 
+static volatile bool s_menu_control_music_exit_pending = false;
+
+/**
+ * @brief Worker that tears down BLE off the sbus dispatcher (M2).
+ */
+static void menu_control_music_exit_task_(void *arg)
+{
+    (void)arg;
+    menu_control_music_exit_();
+    s_menu_control_music_exit_pending = false;
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief Requests exit from the button callback without blocking it.
+ */
+static void menu_control_music_request_exit_(void)
+{
+    if (s_menu_control_music_exit_pending)
+    {
+        return;
+    }
+
+    s_menu_control_music_exit_pending = true;
+    if (xTaskCreate(menu_control_music_exit_task_, "music_exit", 4096, NULL, 4, NULL) != pdPASS)
+    {
+        menu_control_music_exit_();
+        s_menu_control_music_exit_pending = false;
+    }
+}
+
 /**
  * @brief Handles button events for this menu module.
  *
@@ -217,7 +251,7 @@ static void menu_control_music_button_cb_(const poom_sbus_msg_t *msg, void *user
 
         if (s_menu_control_music_left_down && s_menu_control_music_right_down)
         {
-            menu_control_music_exit_();
+            menu_control_music_request_exit_();
             return;
         }
 

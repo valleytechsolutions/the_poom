@@ -16,6 +16,7 @@
 #include "esp_gap_ble_api.h"
 #include "esp_hidd_prf_api.h"
 #include "hid_dev.h"
+#include "hidd_le_prf_int.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -90,6 +91,18 @@ static esp_bd_addr_t s_remote_bda = {0};
 static bool s_gap_cb_registered = false;
 static bool s_hidd_cb_registered = false;
 static bool s_hidd_profile_inited = false;
+
+/**
+ * @brief Forget every registration done against the (now gone) Bluedroid
+ *        instance so the next start registers again from scratch.
+ */
+static void poom_ble_hid_reset_registration_state_(void)
+{
+    s_hidd_profile_inited = false;
+    s_gap_cb_registered = false;
+    s_hidd_cb_registered = false;
+    hidd_le_env.enabled = false;
+}
 
 static const char s_device_name[] = "POOM_HID";
 
@@ -424,6 +437,10 @@ void poom_ble_hid_start(void)
     esp_bluedroid_status_t bd_st = esp_bluedroid_get_status();
     if (bd_st == ESP_BLUEDROID_STATUS_UNINITIALIZED)
     {
+        /* Bluedroid was torn down (possibly by another app): any HID/GAP
+         * registration we remember belongs to the old instance. */
+        poom_ble_hid_reset_registration_state_();
+
         ret = esp_bluedroid_init();
         if (ret != ESP_OK)
         {
@@ -456,21 +473,25 @@ void poom_ble_hid_start(void)
 
     if (!s_gap_cb_registered)
     {
-        if (esp_ble_gap_get_callback() == NULL)
+        /* Always install ours: a callback left by another app would swallow
+         * the security/advertising events HID needs. */
+        ret = esp_ble_gap_register_callback(poom_ble_hid_on_gap_event_);
+        if (ret != ESP_OK)
         {
-            ret = esp_ble_gap_register_callback(poom_ble_hid_on_gap_event_);
-            if (ret != ESP_OK)
-            {
-                POOM_LOGE("gap register callback failed: %s", esp_err_to_name(ret));
-                return;
-            }
+            POOM_LOGE("gap register callback failed: %s", esp_err_to_name(ret));
+            return;
         }
         s_gap_cb_registered = true;
     }
 
     if (!s_hidd_cb_registered)
     {
-        esp_hidd_register_callbacks(poom_ble_hid_on_hidd_event_);
+        ret = esp_hidd_register_callbacks(poom_ble_hid_on_hidd_event_);
+        if (ret != ESP_OK)
+        {
+            POOM_LOGE("hidd register callbacks failed: %s", esp_err_to_name(ret));
+            return;
+        }
         s_hidd_cb_registered = true;
     }
 
@@ -526,6 +547,49 @@ void poom_ble_hid_stop(void)
     s_hid_conn_id = 0U;
     s_secured = false;
     s_conn_cb = NULL;
+
+    /* Full teardown so each start is fresh and other BLE apps can own the
+     * stack afterwards. */
+    if (s_hidd_profile_inited)
+    {
+        (void)esp_hidd_profile_deinit();
+    }
+    poom_ble_hid_reset_registration_state_();
+
+    esp_err_t ret = ESP_OK;
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
+    {
+        ret = esp_bluedroid_disable();
+        if (ret != ESP_OK)
+        {
+            POOM_LOGW("bluedroid disable failed: %s", esp_err_to_name(ret));
+        }
+    }
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED)
+    {
+        ret = esp_bluedroid_deinit();
+        if (ret != ESP_OK)
+        {
+            POOM_LOGW("bluedroid deinit failed: %s", esp_err_to_name(ret));
+        }
+    }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED)
+    {
+        ret = esp_bt_controller_disable();
+        if (ret != ESP_OK)
+        {
+            POOM_LOGW("bt controller disable failed: %s", esp_err_to_name(ret));
+        }
+    }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED)
+    {
+        ret = esp_bt_controller_deinit();
+        if (ret != ESP_OK)
+        {
+            POOM_LOGW("bt controller deinit failed: %s", esp_err_to_name(ret));
+        }
+    }
+    (void)ret;
 }
 
 bool poom_ble_hid_is_started(void)

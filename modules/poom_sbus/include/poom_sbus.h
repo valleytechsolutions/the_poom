@@ -18,7 +18,8 @@ extern "C" {
 
 #define POOM_SBUS_MAX_TOPICS 16
 #define POOM_SBUS_TOPIC_NAME_MAX 32
-#define POOM_SBUS_MSG_DATA_SIZE 128
+/* Largest payload today is button_event_msg_t (8 B); publish truncates. */
+#define POOM_SBUS_MSG_DATA_SIZE 16
 #define POOM_SBUS_MAX_HANDLERS_PER_TOPIC 12
 #define POOM_SBUS_DISPATCH_QUEUE_DEPTH 32
 
@@ -92,6 +93,9 @@ bool poom_sbus_unsubscribe_cb(const char *topic, poom_sbus_handler_t cb, void *u
  * @return bool
  */
 bool poom_sbus_publish(const char *topic, const void *data, size_t len, TickType_t to);
+
+/** @brief Free slots in the dispatch queue (0 before start). */
+UBaseType_t poom_sbus_queue_spaces(void);
 
 #ifdef __cplusplus
 }

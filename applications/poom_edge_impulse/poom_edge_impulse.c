@@ -13,8 +13,12 @@
 #include "esp_http_client.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#include "esp_crt_bundle.h"
+#endif
 #include "poom_imu_stream.h"
 #include "poom_secrets_store.h"
 #include "poom_wifi_ctrl.h"
@@ -50,8 +54,17 @@
 #endif
 
 #ifndef POOM_EDGE_IMPULSE_API_URL
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+/* The API key travels in a header: use TLS verified against the bundle. */
+#define POOM_EDGE_IMPULSE_API_URL "https://ingestion.edgeimpulse.com/api/training/files"
+#else
 #define POOM_EDGE_IMPULSE_API_URL "http://ingestion.edgeimpulse.com/api/training/files"
 #endif
+#endif
+
+#define POOM_EDGE_IMPULSE_HTTP_TIMEOUT_MS (5000)
+/* Upper bound for stop() to wait for an in-flight capture/upload to end. */
+#define POOM_EDGE_IMPULSE_STOP_WAIT_MS (20000U)
 
 #define POOM_EDGE_IMPULSE_WIFI_SSID_MAX_LEN (32U)
 #define POOM_EDGE_IMPULSE_WIFI_PASS_MAX_LEN (64U)
@@ -73,14 +86,16 @@ typedef struct
 {
     bool initialized;
     bool wifi_connected;
-    bool capture_abort_requested;
+    volatile bool capture_abort_requested;
+    volatile bool stop_requested;
     uint32_t sample_period_ms;
     uint32_t capture_timeout_ms;
     char wifi_ssid[POOM_EDGE_IMPULSE_WIFI_SSID_MAX_LEN + 1U];
     char wifi_password[POOM_EDGE_IMPULSE_WIFI_PASS_MAX_LEN + 1U];
     char api_key[POOM_EDGE_IMPULSE_API_KEY_MAX_LEN + 1U];
     char current_label[POOM_EDGE_IMPULSE_LABEL_BUFFER_LEN];
-    TaskHandle_t capture_task;
+    TaskHandle_t volatile capture_task;
+    SemaphoreHandle_t capture_done_sem;
     TimerHandle_t capture_timer;
     poom_edge_impulse_capture_done_cb_t capture_done_cb;
     void* capture_done_user_ctx;
@@ -392,10 +407,13 @@ static esp_err_t poom_edge_impulse_upload_json_(const char* json_payload)
     http_config.url = POOM_EDGE_IMPULSE_API_URL;
     is_https_url = (strncmp(POOM_EDGE_IMPULSE_API_URL, "https://", 8) == 0);
     http_config.transport_type = is_https_url ? HTTP_TRANSPORT_OVER_SSL : HTTP_TRANSPORT_OVER_TCP;
+    http_config.timeout_ms = POOM_EDGE_IMPULSE_HTTP_TIMEOUT_MS;
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
     if(is_https_url)
     {
-        http_config.skip_cert_common_name_check = true;
+        http_config.crt_bundle_attach = esp_crt_bundle_attach;
     }
+#endif
 
     http_client = esp_http_client_init(&http_config);
     if(http_client == NULL)
@@ -455,7 +473,6 @@ static void poom_edge_impulse_capture_task_(void* task_arg)
 
     (void)task_arg;
 
-    s_poom_edge_impulse.capture_task = xTaskGetCurrentTaskHandle();
     s_poom_edge_impulse.capture_abort_requested = false;
     (void)memcpy(capture_label, s_poom_edge_impulse.current_label, sizeof(capture_label));
 
@@ -467,6 +484,11 @@ static void poom_edge_impulse_capture_task_(void* task_arg)
     else
     {
         status = poom_edge_impulse_build_payload_json_(&payload_json);
+        if((status == ESP_OK) && s_poom_edge_impulse.stop_requested)
+        {
+            /* Module is stopping: do not start a network upload. */
+            status = ESP_ERR_INVALID_STATE;
+        }
         if(status == ESP_OK)
         {
             status = poom_edge_impulse_upload_json_(payload_json);
@@ -485,12 +507,21 @@ static void poom_edge_impulse_capture_task_(void* task_arg)
     (void)poom_edge_impulse_capture_timer_stop_();
     free(payload_json);
 
-    s_poom_edge_impulse.capture_task = NULL;
     s_poom_edge_impulse.capture_abort_requested = false;
 
-    if(s_poom_edge_impulse.capture_done_cb != NULL)
     {
-        s_poom_edge_impulse.capture_done_cb(status, capture_label, s_poom_edge_impulse.capture_done_user_ctx);
+        const poom_edge_impulse_capture_done_cb_t done_cb = s_poom_edge_impulse.capture_done_cb;
+        void* const done_ctx = s_poom_edge_impulse.capture_done_user_ctx;
+        if(done_cb != NULL)
+        {
+            done_cb(status, capture_label, done_ctx);
+        }
+    }
+
+    s_poom_edge_impulse.capture_task = NULL;
+    if(s_poom_edge_impulse.capture_done_sem != NULL)
+    {
+        (void)xSemaphoreGive(s_poom_edge_impulse.capture_done_sem);
     }
 
     vTaskDelete(NULL);
@@ -536,16 +567,25 @@ static esp_err_t poom_edge_impulse_start_capture_(const char* label)
         return status;
     }
 
+    if(s_poom_edge_impulse.capture_done_sem != NULL)
+    {
+        /* Drop a stale completion signal before starting a new capture. */
+        (void)xSemaphoreTake(s_poom_edge_impulse.capture_done_sem, 0U);
+    }
+
+    /* xTaskCreate stores the handle before the task can run, so the task
+     * clearing it on completion can never be overwritten afterwards. */
     task_status = xTaskCreate(
         poom_edge_impulse_capture_task_,
         "poom_ei_capture",
         POOM_EDGE_IMPULSE_CAPTURE_STACK_SIZE,
         NULL,
         POOM_EDGE_IMPULSE_CAPTURE_TASK_PRIORITY,
-        NULL);
+        (TaskHandle_t*)&s_poom_edge_impulse.capture_task);
 
     if(task_status != pdPASS)
     {
+        s_poom_edge_impulse.capture_task = NULL;
         return ESP_FAIL;
     }
 
@@ -718,6 +758,16 @@ esp_err_t poom_edge_impulse_start(const poom_edge_impulse_config_t* config)
         ? POOM_EDGE_IMPULSE_DEFAULT_CAPTURE_TIMEOUT_MS
         : config->capture_timeout_ms;
 
+    if(s_poom_edge_impulse.capture_done_sem == NULL)
+    {
+        s_poom_edge_impulse.capture_done_sem = xSemaphoreCreateBinary();
+        if(s_poom_edge_impulse.capture_done_sem == NULL)
+        {
+            return ESP_ERR_NO_MEM;
+        }
+    }
+    s_poom_edge_impulse.stop_requested = false;
+
     poom_imu_stream_init();
 
     status = poom_wifi_ctrl_register_cb(poom_edge_impulse_wifi_ctrl_cb_, NULL);
@@ -731,6 +781,7 @@ esp_err_t poom_edge_impulse_start(const poom_edge_impulse_config_t* config)
     if(status != ESP_OK)
     {
         (void)poom_wifi_ctrl_unregister_cb();
+        (void)poom_wifi_ctrl_deinit();
         POOM_EDGE_IMPULSE_PRINTF_E("poom_wifi_ctrl_sta_connect failed: %s", esp_err_to_name(status));
         return status;
     }
@@ -749,24 +800,26 @@ esp_err_t poom_edge_impulse_start(const poom_edge_impulse_config_t* config)
 esp_err_t poom_edge_impulse_stop(void)
 {
     esp_err_t status = ESP_OK;
-    uint32_t wait_counter;
 
     if(!s_poom_edge_impulse.initialized)
     {
         return ESP_OK;
     }
 
+    /* Join the capture task: sampling aborts at once, an in-flight upload
+     * is bounded by the HTTP timeout. Never tear Wi-Fi/timer down under it. */
+    s_poom_edge_impulse.stop_requested = true;
     s_poom_edge_impulse.capture_abort_requested = true;
-    wait_counter = 0U;
-    while((s_poom_edge_impulse.capture_task != NULL) && (wait_counter < 50U))
+    if((s_poom_edge_impulse.capture_task != NULL) &&
+       (s_poom_edge_impulse.capture_task != xTaskGetCurrentTaskHandle()) &&
+       (s_poom_edge_impulse.capture_done_sem != NULL))
     {
-        vTaskDelay(pdMS_TO_TICKS(10));
-        wait_counter++;
-    }
-
-    if(s_poom_edge_impulse.capture_task != NULL)
-    {
-        POOM_EDGE_IMPULSE_PRINTF_W("capture task still running while stopping");
+        if(xSemaphoreTake(s_poom_edge_impulse.capture_done_sem,
+                          pdMS_TO_TICKS(POOM_EDGE_IMPULSE_STOP_WAIT_MS)) != pdTRUE)
+        {
+            POOM_EDGE_IMPULSE_PRINTF_W("capture task still running, stop deferred");
+            return ESP_ERR_TIMEOUT;
+        }
     }
 
     if(poom_edge_impulse_capture_timer_deinit_() != ESP_OK)
@@ -779,10 +832,17 @@ esp_err_t poom_edge_impulse_stop(void)
         status = ESP_FAIL;
     }
 
+    /* Release the STA this module connected in start(). */
+    (void)poom_wifi_ctrl_sta_disconnect();
+    if(poom_wifi_ctrl_deinit() != ESP_OK)
+    {
+        status = ESP_FAIL;
+    }
+
     s_poom_edge_impulse.initialized = false;
     s_poom_edge_impulse.wifi_connected = false;
     s_poom_edge_impulse.capture_abort_requested = false;
-    s_poom_edge_impulse.capture_task = NULL;
+    s_poom_edge_impulse.stop_requested = false;
 
     POOM_EDGE_IMPULSE_PRINTF_I("module stopped");
     return status;

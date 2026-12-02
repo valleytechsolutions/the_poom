@@ -504,7 +504,7 @@ esp_err_t poom_web_ir_session_send(const char* token, size_t index)
     command = &s_poom_web_ir_session.commands[index];
 
     esp_err_t send_err =
-        ir_tx_send(&s_poom_web_ir_session.transmitter, command->proto, command->address, command->command);
+        ir_tx_send_press(&s_poom_web_ir_session.transmitter, command->proto, command->address, command->command, false);
 
     (void)xSemaphoreGive(mutex);
     return send_err;

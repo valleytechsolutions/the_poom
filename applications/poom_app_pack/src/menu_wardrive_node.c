@@ -476,6 +476,9 @@ static void wdn_rx_(const esp_now_recv_info_t *info, const uint8_t *data, int le
     if(from_core) s->core_heard_ms = wdn_now_ms_();
 
     memset(&evt, 0, offsetof(wdn_evt_t, text));
+    /* The memset stops before the text buffer; terminate it so branches that
+     * never fill it don't leave stack garbage for a reader. */
+    evt.text[0] = '\0';
     memcpy(evt.mac, info->src_addr, 6U);
     if(type == WDN_MSG_CORE_REPLY) {
         const wdn_text_msg_t *msg = (const wdn_text_msg_t *)data;

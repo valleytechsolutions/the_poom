@@ -72,6 +72,17 @@ static const button_map_t s_button_map[] = {
     {DOWN_BUTTON_PIN, DOWN_BUTTON_MASK},
 };
 
+/* Apps compare raw event numbers (and some define fallbacks), so pin the
+ * iot_button enum values they rely on. */
+_Static_assert(BUTTON_PRESS_DOWN == 0, "button event ids changed");
+_Static_assert(BUTTON_PRESS_UP == 1, "button event ids changed");
+_Static_assert(BUTTON_SINGLE_CLICK == 4, "button event ids changed");
+_Static_assert(BUTTON_LONG_PRESS_START == 7, "button event ids changed");
+_Static_assert(BUTTON_LONG_PRESS_HOLD == 8, "button event ids changed");
+_Static_assert(BUTTON_LONG_PRESS_UP == 9, "button event ids changed");
+
+#define BUTTON_HOLD_MIN_FREE_SLOTS (8U)
+
 static const button_event_t s_registered_events[] = {
     BUTTON_PRESS_DOWN,
     BUTTON_PRESS_UP,
@@ -283,7 +294,15 @@ static void button_event_cb(void *arg, void *data)
     event_msg.ts_ms = button_now_ms_();
 
 
-    (void)poom_sbus_publish(BUTTON_TOPIC_ALL, &event_msg, sizeof(event_msg), 0U);
+    /* LONG_PRESS_HOLD repeats every ~20 ms while a key is held. When the bus
+     * is backed up, drop those repeats first so the edge events (release,
+     * click, long-press end) and the launcher's resume still fit. */
+    const bool drop_repeat = (button_event == (uint8_t)BUTTON_LONG_PRESS_HOLD) &&
+                             (poom_sbus_queue_spaces() < BUTTON_HOLD_MIN_FREE_SLOTS);
+    if (!drop_repeat)
+    {
+        (void)poom_sbus_publish(BUTTON_TOPIC_ALL, &event_msg, sizeof(event_msg), 0U);
+    }
 
 #if ZBUS_PUBLISH_PER_BUTTON
     if (button_name < BUTTON_PER_BUTTON_TOPIC_COUNT)

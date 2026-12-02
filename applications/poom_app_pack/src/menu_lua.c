@@ -84,7 +84,7 @@ static char s_menu_lua_sbus_user[] = "menu_lua";
 static menu_lua_state_t s_state = MENU_LUA_STATE_MAIN;
 static menu_lua_opt_t s_opt = MENU_LUA_OPT_RUN_MAIN;
 
-static char s_selected_path[128] = "/sdcard/main.lua";
+static char s_selected_path[256] = "/sdcard/main.lua";
 static volatile bool s_lua_done = false;
 static esp_err_t s_lua_result = ESP_OK;
 static char s_lua_err[96] = "";
@@ -268,16 +268,36 @@ static void menu_lua_sd_exit_cb_(void* user_ctx)
  */
 static void menu_lua_sd_file_selected_cb_(const char* abs_path, void* user_ctx)
 {
+    bool path_ok = true;
+
     (void)user_ctx;
     (void)poom_sd_browser_set_exit_callback(NULL, NULL);
 
     if((abs_path != NULL) && (abs_path[0] != '\0'))
     {
-        (void)snprintf(s_selected_path, sizeof(s_selected_path), "%s", abs_path);
+        /* Never run a truncated path: it would name a different file. */
+        if(strlen(abs_path) >= sizeof(s_selected_path))
+        {
+            path_ok = false;
+        }
+        else
+        {
+            (void)snprintf(s_selected_path, sizeof(s_selected_path), "%s", abs_path);
+        }
     }
 
     menu_lua_show();
-    s_menu_lua_run_requested = true;
+    if(path_ok)
+    {
+        s_menu_lua_run_requested = true;
+    }
+    else
+    {
+        s_lua_result = ESP_ERR_INVALID_SIZE;
+        (void)snprintf(s_lua_err, sizeof(s_lua_err), "%s", "path too long");
+        s_result_hold_cycles = MENU_LUA_RESULT_HOLD_CYCLES;
+        s_state = MENU_LUA_STATE_RESULT;
+    }
 }
 
 /**
@@ -532,5 +552,16 @@ void menu_lua_show(void)
         }
     }
 
-    (void)xTaskCreate(menu_lua_task_, "menu_lua", MENU_LUA_STACK, NULL, MENU_LUA_PRIO, &s_menu_lua_task);
+    if(xTaskCreate(menu_lua_task_, "menu_lua", MENU_LUA_STACK, NULL, MENU_LUA_PRIO, &s_menu_lua_task) != pdPASS)
+    {
+        s_menu_lua_task = NULL;
+        s_menu_lua_active = false;
+        if(s_menu_lua_buttons_subscribed)
+        {
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_lua_button_cb_, s_menu_lua_sbus_user);
+            s_menu_lua_buttons_subscribed = false;
+        }
+        const uint8_t token = 1U;
+        (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+    }
 }

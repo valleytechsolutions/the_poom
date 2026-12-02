@@ -29,6 +29,24 @@ static ws2812_strip_t s_led_strip;
 static bool s_led_inited = false;
 static bool s_led_rainbow_was_running = false;
 
+#define POOM_LUA_WAIT_SLICE_MS (50U)
+#define POOM_LUA_BEEP_MAX_MS (2000)
+
+/**
+ * @brief Aborts the script when a stop was requested.
+ *
+ * Uses a bare "stopped" message (no position) like the instruction hook, so
+ * the caller can tell a user stop from a script error.
+ */
+static void poom_lua_check_stop_(lua_State* L)
+{
+    if(poom_lua_stop_requested())
+    {
+        lua_pushstring(L, "stopped");
+        (void)lua_error(L);
+    }
+}
+
 /**
  * @brief Internal helper for `poom_lua_app_log`.
  *
@@ -55,7 +73,16 @@ static int poom_lua_app_sleep_(lua_State* L)
     {
         ms = 0;
     }
-    vTaskDelay(pdMS_TO_TICKS((uint32_t)ms));
+
+    /* Sleep in slices so B / stop requests are honoured during long waits. */
+    while(ms > 0)
+    {
+        uint32_t slice = (ms > (lua_Integer)POOM_LUA_WAIT_SLICE_MS) ? POOM_LUA_WAIT_SLICE_MS : (uint32_t)ms;
+        poom_lua_check_stop_(L);
+        vTaskDelay(pdMS_TO_TICKS(slice));
+        ms -= (lua_Integer)slice;
+    }
+    poom_lua_check_stop_(L);
     return 0;
 }
 
@@ -78,6 +105,11 @@ static int poom_lua_app_beep_(lua_State* L)
     {
         ms = 0;
     }
+    if(ms > POOM_LUA_BEEP_MAX_MS)
+    {
+        ms = POOM_LUA_BEEP_MAX_MS;
+    }
+    poom_lua_check_stop_(L);
 
     if(!s_buzzer_inited)
     {
@@ -657,9 +689,21 @@ static int poom_lua_buttons_poll_(lua_State* L)
         timeout_ms = 0;
     }
 
-    if(!poom_lua_buttons_poll(&ev, (uint32_t)timeout_ms))
+    /* Wait in slices so a stop request ends a long poll promptly. */
+    for(;;)
     {
-        return 0;
+        uint32_t slice = (timeout_ms > (lua_Integer)POOM_LUA_WAIT_SLICE_MS) ? POOM_LUA_WAIT_SLICE_MS
+                                                                            : (uint32_t)timeout_ms;
+        if(poom_lua_buttons_poll(&ev, slice))
+        {
+            break;
+        }
+        timeout_ms -= (lua_Integer)slice;
+        if(timeout_ms <= 0)
+        {
+            return 0;
+        }
+        poom_lua_check_stop_(L);
     }
 
     lua_pushinteger(L, (lua_Integer)ev.button);

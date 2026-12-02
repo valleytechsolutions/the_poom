@@ -126,6 +126,7 @@ typedef struct
 static bool s_active = false;
 static bool s_buttons_subscribed = false;
 static bool s_wifi_events_registered = false;
+static bool s_wifi_owned = false; /* Wi-Fi was off and the store brought STA up. */
 static volatile bool s_exit_requested = false;
 static volatile bool s_action_requested = false;
 static volatile bool s_cancel_requested = false;
@@ -873,6 +874,12 @@ static esp_err_t game_store_connect_wifi_(void)
         return ESP_OK;
     }
 
+    wifi_mode_t mode;
+    if(esp_wifi_get_mode(&mode) == ESP_ERR_WIFI_NOT_INIT)
+    {
+        s_wifi_owned = true;
+    }
+
     err = poom_secrets_init();
     if(err != ESP_OK)
     {
@@ -1298,6 +1305,14 @@ static void game_store_exit_(void)
     {
         (void)poom_wifi_ctrl_unregister_cb();
         s_wifi_events_registered = false;
+    }
+    poom_game_store_stop_time_sync();
+    if(s_wifi_owned)
+    {
+        /* Leave the radio as we found it: off. */
+        (void)poom_wifi_ctrl_sta_disconnect();
+        (void)poom_wifi_ctrl_deinit();
+        s_wifi_owned = false;
     }
     game_store_free_categories_();
     poom_game_store_free_catalog(&s_catalog);

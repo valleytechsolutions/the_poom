@@ -7,6 +7,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES
         app_update
+        bootloader_support
         board
         button_driver
         esp_app_format

@@ -757,7 +757,10 @@ esp_err_t poom_wifi_ctrl_sta_connect(const char *ssid, const char *password)
         poom_wifi_ctrl_safe_copy_str_(cfg.sta.password, sizeof(cfg.sta.password), password);
     }
 
-    cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    /* An open network needs an OPEN threshold, otherwise the driver never
+     * accepts the AP. */
+    cfg.sta.threshold.authmode = ((password == NULL) || (password[0] == '\0')) ?
+                                 WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
 
     err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
     if (err != ESP_OK)

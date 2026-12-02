@@ -333,7 +333,8 @@ static poom_nfc_card_id_t s_emu_active_id;
 static bool s_emu_active_id_valid = false;
 static menu_nfc_state_t s_emu_running_return_state = MENU_NFC_STATE_EMULATE_LIST;
 
-#define MENU_NFC_SD_MAX_FILES (16)
+/* Upper bound on listed SD dumps; the list grows on the heap up to this. */
+#define MENU_NFC_SD_MAX_FILES (128)
 #define MENU_NFC_SD_NAME_MAX (64)
 typedef enum
 {
@@ -348,12 +349,41 @@ typedef struct
     menu_nfc_sd_item_kind_t kind;
 } menu_nfc_sd_item_t;
 
-static menu_nfc_sd_item_t s_sd_dump_files[MENU_NFC_SD_MAX_FILES];
+static menu_nfc_sd_item_t* s_sd_dump_files = NULL;
+static int s_sd_dump_capacity = 0;
 static int s_sd_dump_count = 0;
 static int s_sd_dump_selected = 0;
 static int s_sd_dump_scroll = 0;
 static char s_restore_rel_path[96];
 static bool s_restore_write_trailers = false;
+
+/* Slow work (NFC field, SD, NVS-free UI changes) requested by the button
+ * callback and executed by the UI task, like scan/read/restore above. */
+typedef enum
+{
+    MENU_NFC_DEFER_NONE = 0,
+    MENU_NFC_DEFER_SCAN_ACTION,
+    MENU_NFC_DEFER_SAVE_TO_SD,
+    MENU_NFC_DEFER_EMV_APP_SELECT,
+    MENU_NFC_DEFER_LOAD_SD_LIST,
+    MENU_NFC_DEFER_AMIIBO_LIST,
+    MENU_NFC_DEFER_AMIIBO_EMULATE,
+    MENU_NFC_DEFER_EMU_SOURCE,
+    MENU_NFC_DEFER_EMU_START_SELECTED,
+    MENU_NFC_DEFER_EMU_START_SD_ITEM,
+} menu_nfc_defer_t;
+
+static volatile menu_nfc_defer_t s_menu_nfc_defer = MENU_NFC_DEFER_NONE;
+static menu_nfc_scan_action_t s_menu_nfc_defer_action;
+static menu_nfc_sd_item_kind_t s_menu_nfc_defer_sd_kind = MENU_NFC_SD_ITEM_NFC_DUMP;
+static menu_nfc_state_t s_menu_nfc_defer_next_state = MENU_NFC_STATE_MAIN;
+static int s_menu_nfc_defer_index = 0;
+/* Frees the callback asks for; done on the UI task, which may be drawing. */
+static volatile bool s_menu_nfc_release_scan_meta_pending = false;
+static volatile bool s_menu_nfc_release_emv_apps_pending = false;
+static volatile bool s_menu_nfc_release_amiibo_pending = false;
+/* Amiibo sync brought STA up from Wi-Fi off; tear it down on exit. */
+static bool s_menu_nfc_wifi_owned = false;
 
 static const char *menu_nfc_scan_card_short_(const poom_nfc_dump_t *dump);
 static const char *menu_nfc_mfr_abbr_(const poom_nfc_dump_t *dump);
@@ -391,10 +421,12 @@ static void menu_nfc_ui_task_(void *arg);
  */
 static void menu_nfc_request_redraw_(void)
 {
+    /* Read the handle once: exit may clear it concurrently. */
+    TaskHandle_t task = s_menu_nfc_ui_task;
     s_menu_nfc_input_dirty = true;
-    if (s_menu_nfc_ui_task != NULL)
+    if (task != NULL)
     {
-        (void)xTaskNotifyGive(s_menu_nfc_ui_task);
+        (void)xTaskNotifyGive(task);
     }
 }
 
@@ -1636,6 +1668,17 @@ static esp_err_t menu_nfc_amiibo_connect_wifi_(void)
     {
         credentials->password[0] = '\0';
     }
+    {
+        wifi_mode_t mode;
+        if(esp_wifi_get_mode(&mode) == ESP_ERR_WIFI_NOT_INIT)
+        {
+            /* Wi-Fi was off: we own it now and stop it on NFC exit. */
+            s_menu_nfc_wifi_owned = true;
+        }
+    }
+    /* Needed so the driver reports GOT_IP. It replaces any event callback set
+     * by another user; poom_wifi_ctrl has no API to register the handlers
+     * without touching the callback. */
     (void)poom_wifi_ctrl_register_cb(NULL, NULL);
     err = poom_wifi_ctrl_sta_connect(
         credentials->ssid, credentials->password[0] != '\0' ? credentials->password : NULL);
@@ -2840,6 +2883,9 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
     }
 
     s_scan_meta->kind = MENU_NFC_SCAN_KIND_MIFARE_READ;
+    /* READ AGAIN re-enters here: start the info list fresh. */
+    s_scan_meta->info_count = 0U;
+    s_scan_meta->info_scroll = 0U;
     menu_nfc_line_copy_(
         (unlocked_sectors == sectors) ? "MIFARE READY" : "MIFARE PARTIAL", s_scan_meta->summary_lines[0]);
     (void)snprintf(
@@ -4251,11 +4297,17 @@ static bool menu_nfc_sd_file_is_mfc_dump_(const char* rel_path)
     (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH, rel_path);
     file = fopen(abs_path, "r");
     if(file == NULL) return false;
-    while(fgets(line, sizeof(line), file) != NULL)
+    /* "Device type" lives in the header: stop at the first data line or after
+     * a few lines instead of reading a whole dump per listed file. */
+    for(unsigned lines = 0U; (lines < 16U) && (fgets(line, sizeof(line), file) != NULL); lines++)
     {
         if(strstr(line, "Device type: Mifare Classic") != NULL)
         {
             is_classic = true;
+            break;
+        }
+        if((strncmp(line, "Block ", 6) == 0) || (strncmp(line, "Page ", 5) == 0))
+        {
             break;
         }
     }
@@ -4276,6 +4328,28 @@ static void menu_nfc_sd_add_item_(const char *name, const char *rel_path, menu_n
     if((name == NULL) || (rel_path == NULL) || (s_sd_dump_count >= MENU_NFC_SD_MAX_FILES))
     {
         return;
+    }
+
+    if(s_sd_dump_count >= s_sd_dump_capacity)
+    {
+        int new_cap = (s_sd_dump_capacity == 0) ? 16 : (s_sd_dump_capacity * 2);
+        if(new_cap > MENU_NFC_SD_MAX_FILES)
+        {
+            new_cap = MENU_NFC_SD_MAX_FILES;
+        }
+        const size_t bytes = (size_t)new_cap * sizeof(menu_nfc_sd_item_t);
+        menu_nfc_sd_item_t* grown = (menu_nfc_sd_item_t*)heap_caps_realloc(
+            s_sd_dump_files, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if(grown == NULL)
+        {
+            grown = (menu_nfc_sd_item_t*)realloc(s_sd_dump_files, bytes);
+        }
+        if(grown == NULL)
+        {
+            return;
+        }
+        s_sd_dump_files = grown;
+        s_sd_dump_capacity = new_cap;
     }
 
     (void)memset(&s_sd_dump_files[s_sd_dump_count], 0, sizeof(s_sd_dump_files[s_sd_dump_count]));
@@ -6336,6 +6410,22 @@ static void menu_nfc_exit_(void)
 
     menu_nfc_scan_meta_release_();
     menu_nfc_amiibo_ctx_release_();
+    s_menu_nfc_defer = MENU_NFC_DEFER_NONE;
+    s_menu_nfc_release_scan_meta_pending = false;
+    s_menu_nfc_release_emv_apps_pending = false;
+    s_menu_nfc_release_amiibo_pending = false;
+    free(s_sd_dump_files);
+    s_sd_dump_files = NULL;
+    s_sd_dump_capacity = 0;
+    s_sd_dump_count = 0;
+    /* SNTP is only stopped if poom_game_store_sync_time() started it. */
+    poom_game_store_stop_time_sync();
+    if(s_menu_nfc_wifi_owned)
+    {
+        (void)poom_wifi_ctrl_sta_disconnect();
+        (void)poom_wifi_ctrl_deinit();
+        s_menu_nfc_wifi_owned = false;
+    }
 
     if(!s_menu_nfc_suppress_resume)
     {
@@ -6364,6 +6454,14 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     (void)memcpy(&ev, msg->data, sizeof(ev));
 
     if (ev.event != BUTTON_SINGLE_CLICK)
+    {
+        return;
+    }
+
+    /* The UI task is still running deferred work or a pending free: drop
+     * input until it is done so state is not changed underneath it. */
+    if((s_menu_nfc_defer != MENU_NFC_DEFER_NONE) || s_menu_nfc_release_scan_meta_pending ||
+       s_menu_nfc_release_emv_apps_pending || s_menu_nfc_release_amiibo_pending)
     {
         return;
     }
@@ -6409,7 +6507,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_AMIIBO_MENU)
         {
-            menu_nfc_amiibo_ctx_release_();
+            s_menu_nfc_release_amiibo_pending = true;
             s_state = MENU_NFC_STATE_MAIN;
         }
         else if ((s_state == MENU_NFC_STATE_EMULATE_LIST) || (s_state == MENU_NFC_STATE_EMULATE_SD_LIST))
@@ -6428,7 +6526,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             if(menu_nfc_scan_primary_state_() == MENU_NFC_STATE_SCAN_INFO)
             {
-                menu_nfc_scan_meta_release_();
+                s_menu_nfc_release_scan_meta_pending = true;
                 s_state = MENU_NFC_STATE_MAIN;
             }
             else
@@ -6446,7 +6544,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_SCAN_RESULT)
         {
-            menu_nfc_scan_meta_release_();
+            s_menu_nfc_release_scan_meta_pending = true;
             s_state = MENU_NFC_STATE_MAIN;
         }
         else if (s_state == MENU_NFC_STATE_SCAN_ACTIONS)
@@ -6455,12 +6553,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_EMV_APP_SELECT)
         {
-            if(s_scan_meta != NULL)
-            {
-                free(s_scan_meta->emv_apps);
-                s_scan_meta->emv_apps = NULL;
-                s_scan_meta->emv_app_count = 0U;
-            }
+            s_menu_nfc_release_emv_apps_pending = true;
             s_state = MENU_NFC_STATE_SCAN_ACTIONS;
         }
         else if (s_state == MENU_NFC_STATE_EMULATE_SOURCE)
@@ -6524,8 +6617,9 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
             else if(s_opt == MENU_NFC_OPT_RESTORE)
             {
-                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_MFC_DUMP);
-                s_state = MENU_NFC_STATE_RESTORE_SD_LIST;
+                s_menu_nfc_defer_sd_kind = MENU_NFC_SD_ITEM_MFC_DUMP;
+                s_menu_nfc_defer_next_state = MENU_NFC_STATE_RESTORE_SD_LIST;
+                s_menu_nfc_defer = MENU_NFC_DEFER_LOAD_SD_LIST;
             }
             else if(s_opt == MENU_NFC_OPT_KEYS)
             {
@@ -6585,8 +6679,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
             else if(s_amiibo->menu_sel == MENU_NFC_AMIIBO_USE)
             {
-                menu_nfc_amiibo_load_files_();
-                s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                s_menu_nfc_defer = MENU_NFC_DEFER_AMIIBO_LIST;
             }
             else
             {
@@ -6681,13 +6774,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         else if(ev.button == BTN_A && s_sd_dump_selected >= 0 &&
                 s_sd_dump_selected < s_sd_dump_count)
         {
-            (void)snprintf(s_amiibo->name,
-                           sizeof(s_amiibo->name),
-                           "%s",
-                           s_sd_dump_files[s_sd_dump_selected].name);
-            s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
-            menu_nfc_emu_start_mful_image_(
-                s_sd_dump_files[s_sd_dump_selected].rel_path, MENU_NFC_STATE_AMIIBO_LIST);
+            s_menu_nfc_defer_index = s_sd_dump_selected;
+            s_menu_nfc_defer = MENU_NFC_DEFER_AMIIBO_EMULATE;
         }
         menu_nfc_request_redraw_();
         return;
@@ -6699,7 +6787,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             if((s_scan_meta != NULL) && (s_scan_meta->kind == MENU_NFC_SCAN_KIND_EMV))
             {
-                menu_nfc_scan_save_to_sd_();
+                s_menu_nfc_defer = MENU_NFC_DEFER_SAVE_TO_SD;
+                menu_nfc_request_redraw_();
             }
             else
             {
@@ -6723,7 +6812,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             if((s_scan_meta != NULL) && (s_scan_meta->kind == MENU_NFC_SCAN_KIND_EMV))
             {
-                menu_nfc_scan_save_to_sd_();
+                s_menu_nfc_defer = MENU_NFC_DEFER_SAVE_TO_SD;
+                menu_nfc_request_redraw_();
             }
             else
             {
@@ -6794,7 +6884,9 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 }
                 else
                 {
-                    menu_nfc_scan_run_action_(action);
+                    s_menu_nfc_defer_action = action;
+                    s_menu_nfc_defer = MENU_NFC_DEFER_SCAN_ACTION;
+                    menu_nfc_request_redraw_();
                 }
             }
         }
@@ -6822,14 +6914,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(ev.button == BTN_A)
         {
-            if(!menu_nfc_prepare_selected_emv_app_())
-            {
-                menu_nfc_set_info_return_(
-                    "Read failed", "Hold card near", MENU_NFC_STATE_EMV_APP_SELECT);
-                return;
-            }
-            s_scan_meta->info_scroll = 0U;
-            s_state = menu_nfc_scan_primary_state_();
+            s_menu_nfc_defer = MENU_NFC_DEFER_EMV_APP_SELECT;
             menu_nfc_request_redraw_();
         }
         return;
@@ -6855,29 +6940,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if (ev.button == BTN_A)
         {
-            if (s_emu_source_sel == MENU_NFC_EMU_SRC_EMBEDDED)
-            {
-                menu_nfc_load_store_cache_();
-                if (s_store_cache.count == 0U)
-                {
-                    menu_nfc_set_info_return_("No embedded cards", "Scan + Save first", MENU_NFC_STATE_EMULATE_SOURCE);
-                }
-                else
-                {
-                    s_state = MENU_NFC_STATE_EMULATE_LIST;
-                    menu_nfc_request_redraw_();
-                }
-            }
-            else if (s_emu_source_sel == MENU_NFC_EMU_SRC_SD)
-            {
-                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
-                s_state = MENU_NFC_STATE_EMULATE_SD_LIST;
-                menu_nfc_request_redraw_();
-            }
-            else
-            {
-                menu_nfc_emu_start_t4t_default_(MENU_NFC_STATE_EMULATE_SOURCE);
-            }
+            s_menu_nfc_defer = MENU_NFC_DEFER_EMU_SOURCE;
+            menu_nfc_request_redraw_();
         }
         return;
     }
@@ -6946,7 +7010,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if (ev.button == BTN_A)
         {
-            menu_nfc_emu_start_selected_();
+            s_menu_nfc_defer = MENU_NFC_DEFER_EMU_START_SELECTED;
+            menu_nfc_request_redraw_();
         }
         return;
     }
@@ -6967,26 +7032,9 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             if ((s_sd_dump_selected >= 0) && (s_sd_dump_selected < s_sd_dump_count))
             {
-                const menu_nfc_sd_item_t *item = &s_sd_dump_files[s_sd_dump_selected];
-                if(menu_nfc_sd_file_has_page_dump_(item->rel_path))
-                {
-                    menu_nfc_emu_start_mful_image_(item->rel_path, MENU_NFC_STATE_EMULATE_SD_LIST);
-                }
-                else
-                {
-                    poom_nfc_card_id_t id;
-                    const esp_err_t err = poom_nfc_dump_load_card_id_from_sd(item->rel_path, &id);
-                    if (err != ESP_OK)
-                    {
-                        char line1[22];
-                        (void)snprintf(line1, sizeof(line1), "err=%d", (int)err);
-                        menu_nfc_set_info_return_("Load failed", line1, MENU_NFC_STATE_EMULATE_SD_LIST);
-                    }
-                    else
-                    {
-                        menu_nfc_emu_start_id_(&id, true, MENU_NFC_STATE_EMULATE_SD_LIST);
-                    }
-                }
+                s_menu_nfc_defer_index = s_sd_dump_selected;
+                s_menu_nfc_defer = MENU_NFC_DEFER_EMU_START_SD_ITEM;
+                menu_nfc_request_redraw_();
             }
         }
         return;
@@ -7063,6 +7111,156 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 }
 
 /**
+ * @brief Performs frees and slow work requested by the button callback.
+ *
+ * Runs on the UI task only, so nothing it frees can be in use by a draw.
+ */
+static void menu_nfc_run_deferred_(void)
+{
+    if(s_menu_nfc_release_emv_apps_pending)
+    {
+        if(s_scan_meta != NULL)
+        {
+            free(s_scan_meta->emv_apps);
+            s_scan_meta->emv_apps = NULL;
+            s_scan_meta->emv_app_count = 0U;
+        }
+        s_menu_nfc_release_emv_apps_pending = false;
+        s_menu_nfc_input_dirty = true;
+    }
+    if(s_menu_nfc_release_scan_meta_pending)
+    {
+        menu_nfc_scan_meta_release_();
+        s_menu_nfc_release_scan_meta_pending = false;
+        s_menu_nfc_input_dirty = true;
+    }
+    if(s_menu_nfc_release_amiibo_pending)
+    {
+        menu_nfc_amiibo_ctx_release_();
+        s_menu_nfc_release_amiibo_pending = false;
+        s_menu_nfc_input_dirty = true;
+    }
+
+    const menu_nfc_defer_t defer = s_menu_nfc_defer;
+    if(defer == MENU_NFC_DEFER_NONE)
+    {
+        return;
+    }
+
+    switch(defer)
+    {
+        case MENU_NFC_DEFER_SCAN_ACTION:
+            if(s_scan_meta != NULL)
+            {
+                menu_nfc_scan_run_action_(s_menu_nfc_defer_action);
+            }
+            break;
+
+        case MENU_NFC_DEFER_SAVE_TO_SD:
+            menu_nfc_scan_save_to_sd_();
+            break;
+
+        case MENU_NFC_DEFER_EMV_APP_SELECT:
+            if(!menu_nfc_prepare_selected_emv_app_())
+            {
+                menu_nfc_set_info_return_(
+                    "Read failed", "Hold card near", MENU_NFC_STATE_EMV_APP_SELECT);
+            }
+            else if(s_scan_meta != NULL)
+            {
+                s_scan_meta->info_scroll = 0U;
+                s_state = menu_nfc_scan_primary_state_();
+            }
+            break;
+
+        case MENU_NFC_DEFER_LOAD_SD_LIST:
+            menu_nfc_sd_load_items_(s_menu_nfc_defer_sd_kind);
+            s_state = s_menu_nfc_defer_next_state;
+            break;
+
+        case MENU_NFC_DEFER_AMIIBO_LIST:
+            menu_nfc_amiibo_load_files_();
+            s_state = MENU_NFC_STATE_AMIIBO_LIST;
+            break;
+
+        case MENU_NFC_DEFER_AMIIBO_EMULATE:
+        {
+            const int idx = s_menu_nfc_defer_index;
+            if((s_amiibo != NULL) && (idx >= 0) && (idx < s_sd_dump_count))
+            {
+                (void)snprintf(s_amiibo->name, sizeof(s_amiibo->name), "%s", s_sd_dump_files[idx].name);
+                s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+                menu_nfc_emu_start_mful_image_(s_sd_dump_files[idx].rel_path, MENU_NFC_STATE_AMIIBO_LIST);
+            }
+            break;
+        }
+
+        case MENU_NFC_DEFER_EMU_SOURCE:
+            if (s_emu_source_sel == MENU_NFC_EMU_SRC_EMBEDDED)
+            {
+                menu_nfc_load_store_cache_();
+                if (s_store_cache.count == 0U)
+                {
+                    menu_nfc_set_info_return_("No embedded cards", "Scan + Save first", MENU_NFC_STATE_EMULATE_SOURCE);
+                }
+                else
+                {
+                    s_state = MENU_NFC_STATE_EMULATE_LIST;
+                }
+            }
+            else if (s_emu_source_sel == MENU_NFC_EMU_SRC_SD)
+            {
+                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
+                s_state = MENU_NFC_STATE_EMULATE_SD_LIST;
+            }
+            else
+            {
+                menu_nfc_emu_start_t4t_default_(MENU_NFC_STATE_EMULATE_SOURCE);
+            }
+            break;
+
+        case MENU_NFC_DEFER_EMU_START_SELECTED:
+            menu_nfc_emu_start_selected_();
+            break;
+
+        case MENU_NFC_DEFER_EMU_START_SD_ITEM:
+        {
+            const int idx = s_menu_nfc_defer_index;
+            if ((idx >= 0) && (idx < s_sd_dump_count))
+            {
+                const menu_nfc_sd_item_t *item = &s_sd_dump_files[idx];
+                if(menu_nfc_sd_file_has_page_dump_(item->rel_path))
+                {
+                    menu_nfc_emu_start_mful_image_(item->rel_path, MENU_NFC_STATE_EMULATE_SD_LIST);
+                }
+                else
+                {
+                    poom_nfc_card_id_t id;
+                    const esp_err_t err = poom_nfc_dump_load_card_id_from_sd(item->rel_path, &id);
+                    if (err != ESP_OK)
+                    {
+                        char line1[22];
+                        (void)snprintf(line1, sizeof(line1), "err=%d", (int)err);
+                        menu_nfc_set_info_return_("Load failed", line1, MENU_NFC_STATE_EMULATE_SD_LIST);
+                    }
+                    else
+                    {
+                        menu_nfc_emu_start_id_(&id, true, MENU_NFC_STATE_EMULATE_SD_LIST);
+                    }
+                }
+            }
+            break;
+        }
+
+        default:
+            break;
+    }
+
+    s_menu_nfc_defer = MENU_NFC_DEFER_NONE;
+    s_menu_nfc_input_dirty = true;
+}
+
+/**
  * @brief Runs the internal task for this menu module.
  *
  * @param[in] arg Parameter passed to the helper.
@@ -7089,6 +7287,8 @@ static void menu_nfc_ui_task_(void *arg)
             }
             break;
         }
+
+        menu_nfc_run_deferred_();
 
         if ((s_state == MENU_NFC_STATE_INFO) && (xTaskGetTickCount() >= s_info_until_tick))
         {
@@ -7256,6 +7456,10 @@ void menu_nfc_show(void)
     s_menu_nfc_t2t_read_requested = false;
     s_menu_nfc_t2t_read_active = false;
     s_menu_nfc_input_dirty = true;
+    s_menu_nfc_defer = MENU_NFC_DEFER_NONE;
+    s_menu_nfc_release_scan_meta_pending = false;
+    s_menu_nfc_release_emv_apps_pending = false;
+    s_menu_nfc_release_amiibo_pending = false;
     s_scan_dump_valid = false;
     s_scan_ndef_known = false;
     menu_nfc_scan_meta_release_();
@@ -7284,5 +7488,9 @@ void menu_nfc_show(void)
         }
     }
 
-    (void)xTaskCreate(menu_nfc_ui_task_, "menu_nfc", MENU_NFC_STACK, NULL, MENU_NFC_PRIO, &s_menu_nfc_ui_task);
+    if (xTaskCreate(menu_nfc_ui_task_, "menu_nfc", MENU_NFC_STACK, NULL, MENU_NFC_PRIO, &s_menu_nfc_ui_task) != pdPASS)
+    {
+        s_menu_nfc_ui_task = NULL;
+        menu_nfc_exit_();
+    }
 }

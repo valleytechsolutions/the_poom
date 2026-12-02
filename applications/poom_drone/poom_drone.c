@@ -96,8 +96,10 @@ static poom_drone_config_t s_cfg;
 static poom_drone_report_cb_t s_report_cb = NULL;
 static void *s_report_cb_ctx = NULL;
 
-static TaskHandle_t s_ctrl_task_handle = NULL;
-static TaskHandle_t s_parser_task_handle = NULL;
+#define POOM_DRONE_STOP_TIMEOUT_MS (3000U)
+
+static TaskHandle_t volatile s_ctrl_task_handle = NULL;
+static TaskHandle_t volatile s_parser_task_handle = NULL;
 static QueueHandle_t s_parse_queue = NULL;
 static volatile bool s_scanner_running = false;
 
@@ -763,14 +765,66 @@ static void poom_drone_parser_task_(void* arg) {
     (void)arg;
 
     while(s_scanner_running) {
-        if((s_parse_queue != NULL) &&
-           (xQueueReceive(s_parse_queue, &item, pdMS_TO_TICKS(200U)) == pdPASS)) {
+        QueueHandle_t queue = s_parse_queue;
+        if((queue != NULL) &&
+           (xQueueReceive(queue, &item, pdMS_TO_TICKS(200U)) == pdPASS)) {
             poom_drone_process_item_(&item);
         }
     }
 
     s_parser_task_handle = NULL;
     vTaskDelete(NULL);
+}
+
+/**
+ * @brief Cheap pre-filter run in the Wi-Fi RX callback so only frames the
+ *        parser can decode (and PCAP should store) are queued: NAN frames
+ *        addressed to the ODID NAN destination, or beacons carrying a
+ *        vendor IE with a supported Remote ID OUI and type 0x0D.
+ */
+static bool poom_drone_is_drone_frame_(const uint8_t *payload, size_t len)
+{
+    size_t offset;
+
+    if ((payload == NULL) || (len < POOM_DRONE_MIN_HEADER_LENGTH))
+    {
+        return false;
+    }
+
+    if (memcmp(&payload[POOM_DRONE_NAN_DEST_OFFSET], s_nan_destination, POOM_DRONE_NAN_DEST_SIZE) == 0)
+    {
+        return true;
+    }
+
+    if (payload[0] != 0x80U)
+    {
+        return false;
+    }
+
+    offset = POOM_DRONE_BEACON_OFFSET;
+    while ((offset + 1U) < len)
+    {
+        const uint8_t element_type = payload[offset];
+        const uint8_t element_len = payload[offset + 1U];
+        const size_t element_end = offset + POOM_DRONE_BEACON_ELEMENT_HDR_SIZE + element_len;
+
+        if (element_end > len)
+        {
+            break;
+        }
+
+        if ((element_type == 0xddU) &&
+            (element_len >= (POOM_DRONE_VENDOR_OUI_SIZE + 1U + 1U)) &&
+            (payload[offset + 2U + POOM_DRONE_VENDOR_OUI_SIZE] == 0x0DU) &&
+            poom_drone_is_supported_vendor_oui_(&payload[offset + 2U], element_len))
+        {
+            return true;
+        }
+
+        offset = element_end;
+    }
+
+    return false;
 }
 
 /**
@@ -785,7 +839,8 @@ static void poom_drone_promiscuous_rx_cb_(void* buf, wifi_promiscuous_pkt_type_t
     poom_drone_item_t item;
     size_t copy_len;
 
-    if(!s_scanner_running || (type != WIFI_PKT_MGMT) || (buf == NULL) || (s_parse_queue == NULL)) {
+    QueueHandle_t queue = s_parse_queue;
+    if(!s_scanner_running || (type != WIFI_PKT_MGMT) || (buf == NULL) || (queue == NULL)) {
         return;
     }
 
@@ -795,11 +850,18 @@ static void poom_drone_promiscuous_rx_cb_(void* buf, wifi_promiscuous_pkt_type_t
     }
 
     copy_len = (size_t)packet->rx_ctrl.sig_len;
+    if(copy_len > 4U) {
+        copy_len -= 4U; /* sig_len includes the FCS: keep it out of IE parsing and PCAP */
+    }
     if(copy_len > POOM_DRONE_FRAME_MAX_LENGTH) {
         copy_len = POOM_DRONE_FRAME_MAX_LENGTH;
     }
 
     if(copy_len < POOM_DRONE_MIN_HEADER_LENGTH) {
+        return;
+    }
+
+    if(!poom_drone_is_drone_frame_(packet->payload, copy_len)) {
         return;
     }
 
@@ -811,7 +873,7 @@ static void poom_drone_promiscuous_rx_cb_(void* buf, wifi_promiscuous_pkt_type_t
     memcpy(item.payload, packet->payload, copy_len);
     memcpy(item.mac, &item.payload[10], sizeof(item.mac));
 
-    (void)xQueueSend(s_parse_queue, &item, 0U);
+    (void)xQueueSend(queue, &item, 0U);
 }
 
 /**
@@ -825,7 +887,8 @@ static void poom_drone_ble_scan_cb_(const esp_ble_gap_cb_param_t *scan_result)
     const uint8_t *adv;
     uint8_t adv_len;
 
-    if ((scan_result == NULL) || !s_scanner_running || (s_parse_queue == NULL))
+    QueueHandle_t queue = s_parse_queue;
+    if ((scan_result == NULL) || !s_scanner_running || (queue == NULL))
     {
         return;
     }
@@ -875,6 +938,8 @@ static void poom_drone_ble_scan_cb_(const esp_ble_gap_cb_param_t *scan_result)
                         }
                         else if ((payload_off + ODID_MESSAGE_SIZE) > end)
                         {
+                            /* Too short: skip this AD field (must advance i). */
+                            i = end;
                             continue;
                         }
 
@@ -891,7 +956,7 @@ static void poom_drone_ble_scan_cb_(const esp_ble_gap_cb_param_t *scan_result)
 
                             memcpy(item.mac, scan_result->scan_rst.bda, sizeof(item.mac));
                             memcpy(item.payload, &adv[payload_off], item.length);
-                            (void)xQueueSend(s_parse_queue, &item, 0U);
+                            (void)xQueueSend(queue, &item, 0U);
                         }
                     }
                 }
@@ -1097,7 +1162,7 @@ static void poom_drone_ctrl_task_(void *arg)
                         (void)esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
                         s_channel_index++;
                     }
-                    vTaskDelay(pdMS_TO_TICKS((s_cfg.hop_interval_ms != 0U) ? s_cfg.hop_interval_ms : POOM_DRONE_DEFAULT_HOP_MS));
+                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((s_cfg.hop_interval_ms != 0U) ? s_cfg.hop_interval_ms : POOM_DRONE_DEFAULT_HOP_MS));
                 }
             }
 
@@ -1119,7 +1184,7 @@ static void poom_drone_ctrl_task_(void *arg)
                 const uint32_t end_ms = both ? (poom_drone_now_ms_() + s_cfg.ble_phase_ms) : UINT32_MAX;
                 while (s_scanner_running && (poom_drone_now_ms_() < end_ms))
                 {
-                    vTaskDelay(pdMS_TO_TICKS(200U));
+                    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200U));
                 }
             }
 
@@ -1129,9 +1194,9 @@ static void poom_drone_ctrl_task_(void *arg)
             }
         }
 
-        if (!both)
+        if (!both && s_scanner_running)
         {
-            vTaskDelay(pdMS_TO_TICKS(200U));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200U));
         }
     }
 
@@ -1240,17 +1305,21 @@ esp_err_t poom_drone_start_ex(const poom_drone_config_t *cfg)
 
     s_scanner_running = true;
 
-    if (xTaskCreate(poom_drone_parser_task_, "poom_drone_parser", 4096, NULL, 5, &s_parser_task_handle) != pdPASS)
+    TaskHandle_t task = NULL;
+    if (xTaskCreate(poom_drone_parser_task_, "poom_drone_parser", 4096, NULL, 5, &task) != pdPASS)
     {
         (void)poom_drone_stop();
         return ESP_FAIL;
     }
+    s_parser_task_handle = task;
 
-    if (xTaskCreate(poom_drone_ctrl_task_, "poom_drone_ctrl", 3584, NULL, 5, &s_ctrl_task_handle) != pdPASS)
+    task = NULL;
+    if (xTaskCreate(poom_drone_ctrl_task_, "poom_drone_ctrl", 3584, NULL, 5, &task) != pdPASS)
     {
         (void)poom_drone_stop();
         return ESP_FAIL;
     }
+    s_ctrl_task_handle = task;
 
     POOM_DRONE_PRINTF_I("DroneID scanner started (mask=0x%lx)", (unsigned long)s_cfg.scan_mask);
     return ESP_OK;
@@ -1271,25 +1340,51 @@ esp_err_t poom_drone_stop(void)
 
     s_scanner_running = false;
 
-    if (s_ctrl_task_handle != NULL)
+    /* Cooperative stop: tasks see !s_scanner_running, clean up, clear their
+     * own handle and delete themselves. Never vTaskDelete() them from here,
+     * they may be inside the Wi-Fi/BLE stack or holding the PCAP writer. */
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
+    TaskHandle_t ctrl = s_ctrl_task_handle;
+    if (ctrl != NULL)
     {
-        xTaskNotifyGive(s_ctrl_task_handle);
-        vTaskDelay(pdMS_TO_TICKS(20U));
-        vTaskDelete(s_ctrl_task_handle);
-        s_ctrl_task_handle = NULL;
+        xTaskNotifyGive(ctrl);
     }
 
-    if (s_parser_task_handle != NULL)
+    const TickType_t start = xTaskGetTickCount();
+    while (((s_ctrl_task_handle != NULL) && (s_ctrl_task_handle != self)) ||
+           ((s_parser_task_handle != NULL) && (s_parser_task_handle != self)))
     {
-        xTaskNotifyGive(s_parser_task_handle);
-        vTaskDelay(pdMS_TO_TICKS(20U));
-        vTaskDelete(s_parser_task_handle);
-        s_parser_task_handle = NULL;
+        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(POOM_DRONE_STOP_TIMEOUT_MS))
+        {
+            POOM_DRONE_PRINTF_E("Timeout waiting for drone tasks to exit");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10U));
     }
 
-    poom_drone_ble_stop_();
-    poom_drone_wifi_stop_();
-    poom_drone_pcap_stop_();
+    /* A parser still alive here was either too slow or is the caller (stop
+     * from a report callback); it exits on its own once it returns. */
+    const bool ctrl_exited = (s_ctrl_task_handle == NULL);
+    const bool parser_exited = (s_parser_task_handle == NULL);
+    const bool tasks_exited = ctrl_exited && parser_exited;
+
+    if (ctrl_exited)
+    {
+        poom_drone_ble_stop_();
+        poom_drone_wifi_stop_();
+    }
+    if (parser_exited)
+    {
+        poom_drone_pcap_stop_();
+    }
+
+    if (!tasks_exited)
+    {
+        /* A task may still use the queue/device table: leak instead of UAF. */
+        s_parse_queue = NULL;
+        s_devices = NULL;
+        return ESP_ERR_TIMEOUT;
+    }
 
     if (s_parse_queue != NULL)
     {

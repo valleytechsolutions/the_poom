@@ -20,6 +20,7 @@
 #include "button_driver.h"
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
+#include "esp_image_format.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_system.h"
@@ -34,6 +35,12 @@
 #define POOM_BOOT_POLICY_KEY_GAME    "game_pres"
 #define POOM_BOOT_POLICY_KEY_GAME_ID "game_id"
 #define POOM_BOOT_POLICY_KEY_GAME_VER "game_ver"
+/* Web DFU can only write the inactive slot (ota_1, the game slot). The new
+ * firmware then promotes itself into ota_0 on its first boot.
+ * 1 = image waiting in ota_1, 2 = promoted, erase the ota_1 copy. */
+#define POOM_BOOT_POLICY_KEY_FW_PEND "fw_pend"
+#define POOM_BOOT_POLICY_FW_PEND_COPY  (1U)
+#define POOM_BOOT_POLICY_FW_PEND_CLEAN (2U)
 #define POOM_BOOT_POLICY_APPS_DIR    "/sdcard/apps"
 #define POOM_BOOT_POLICY_BUFFER_SIZE (4096U)
 
@@ -119,7 +126,57 @@ static bool poom_boot_policy_partition_has_valid_app_(const esp_partition_t* par
  */
 static esp_err_t poom_boot_policy_apply_effective_boot_(void)
 {
+    const esp_partition_t* boot = esp_ota_get_boot_partition();
+
+    /* Only rewrite otadata when it is not already ota_0 (avoids a flash
+     * sector erase on every boot). */
+    if((boot != NULL) && (boot->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_0))
+    {
+        return ESP_OK;
+    }
     return poom_boot_policy_set_boot_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+}
+
+/**
+ * @brief Reads the web-DFU pending state (0 when unset).
+ */
+static uint32_t poom_boot_policy_fw_pend_state_(void)
+{
+    uint32_t value = 0U;
+
+    if(poom_secrets_get_u32(POOM_BOOT_POLICY_KEY_FW_PEND, &value) != ESP_OK)
+    {
+        return 0U;
+    }
+    return value;
+}
+
+/**
+ * @brief Drops the stale POOM copy left in ota_1 after a promotion.
+ *
+ * Runs from ota_0, so erasing the first sector of ota_1 is safe; the slot is
+ * then reported as "no game" instead of offering the old firmware as a game.
+ */
+static void poom_boot_policy_finish_fw_cleanup_(void)
+{
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    const esp_partition_t* ota_1 = poom_boot_policy_find_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_1);
+
+    if((running == NULL) || (running->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0) || (ota_1 == NULL))
+    {
+        return;
+    }
+    if(poom_boot_policy_fw_pend_state_() != POOM_BOOT_POLICY_FW_PEND_CLEAN)
+    {
+        return;
+    }
+    if(esp_partition_erase_range(ota_1, 0U, ota_1->erase_size) != ESP_OK)
+    {
+        POOM_BOOT_POLICY_PRINTF_W("could not clear old firmware copy in ota_1");
+        return;
+    }
+    (void)poom_secrets_set_u32(POOM_BOOT_POLICY_KEY_FW_PEND, 0U);
+    (void)poom_boot_policy_clear_game_identity();
 }
 
 /**
@@ -239,6 +296,8 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
         return err;
     }
 
+    poom_boot_policy_finish_fw_cleanup_();
+
     if(poom_boot_policy_rescue_button_pressed_())
     {
         POOM_BOOT_POLICY_PRINTF_I("Rescue button held at boot; forcing POOM");
@@ -252,6 +311,112 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     }
 
     return poom_boot_policy_apply_effective_boot_();
+}
+
+/**
+ * @copydoc poom_boot_policy_mark_fw_update_pending
+ */
+esp_err_t poom_boot_policy_mark_fw_update_pending(void)
+{
+    return poom_secrets_set_u32(POOM_BOOT_POLICY_KEY_FW_PEND, POOM_BOOT_POLICY_FW_PEND_COPY);
+}
+
+/**
+ * @copydoc poom_boot_policy_fw_update_pending
+ */
+bool poom_boot_policy_fw_update_pending(void)
+{
+    const esp_partition_t* running = esp_ota_get_running_partition();
+
+    return (running != NULL) &&
+           (running->subtype == ESP_PARTITION_SUBTYPE_APP_OTA_1) &&
+           (poom_boot_policy_fw_pend_state_() == POOM_BOOT_POLICY_FW_PEND_COPY);
+}
+
+/**
+ * @copydoc poom_boot_policy_finish_fw_update
+ */
+esp_err_t poom_boot_policy_finish_fw_update(poom_boot_policy_progress_cb_t progress_cb, void* user)
+{
+    const esp_partition_t* src = esp_ota_get_running_partition();
+    const esp_partition_t* dst = poom_boot_policy_find_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_0);
+    esp_image_metadata_t meta;
+    esp_ota_handle_t ota_handle = 0;
+    uint8_t* buffer = NULL;
+    size_t image_len = 0U;
+    size_t done = 0U;
+    uint8_t last_pct = 255U;
+    esp_err_t err;
+
+    if(!poom_boot_policy_fw_update_pending() || (dst == NULL))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    const esp_partition_pos_t pos = {.offset = src->address, .size = src->size};
+    (void)memset(&meta, 0, sizeof(meta));
+    err = esp_image_verify(ESP_IMAGE_VERIFY_SILENT, &pos, &meta);
+    image_len = meta.image_len;
+    if((err != ESP_OK) || (image_len == 0U) || (image_len > dst->size))
+    {
+        /* Not promotable: forget it so we don't retry on every boot. */
+        (void)poom_secrets_set_u32(POOM_BOOT_POLICY_KEY_FW_PEND, 0U);
+        return (err != ESP_OK) ? err : ESP_ERR_INVALID_SIZE;
+    }
+
+    buffer = (uint8_t*)malloc(POOM_BOOT_POLICY_BUFFER_SIZE);
+    if(buffer == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    err = esp_ota_begin(dst, image_len, &ota_handle);
+    while((err == ESP_OK) && (done < image_len))
+    {
+        size_t chunk = image_len - done;
+        if(chunk > POOM_BOOT_POLICY_BUFFER_SIZE)
+        {
+            chunk = POOM_BOOT_POLICY_BUFFER_SIZE;
+        }
+        err = esp_partition_read(src, done, buffer, chunk);
+        if(err == ESP_OK)
+        {
+            err = esp_ota_write(ota_handle, buffer, chunk);
+        }
+        if(err == ESP_OK)
+        {
+            done += chunk;
+            const uint8_t pct = (uint8_t)((done * 100U) / image_len);
+            if((progress_cb != NULL) && (pct != last_pct))
+            {
+                last_pct = pct;
+                progress_cb(pct, user);
+            }
+        }
+    }
+    free(buffer);
+
+    if(err == ESP_OK)
+    {
+        err = esp_ota_end(ota_handle);
+    }
+    else if(ota_handle != 0)
+    {
+        (void)esp_ota_abort(ota_handle);
+    }
+    if(err == ESP_OK)
+    {
+        err = esp_ota_set_boot_partition(dst);
+    }
+    if(err != ESP_OK)
+    {
+        /* Keep the pending flag: ota_1 still boots and retries next time. */
+        return err;
+    }
+
+    (void)poom_secrets_set_u32(POOM_BOOT_POLICY_KEY_FW_PEND, POOM_BOOT_POLICY_FW_PEND_CLEAN);
+    (void)poom_boot_policy_set_game_present(false);
+    return ESP_OK;
 }
 
 /**
@@ -493,6 +658,9 @@ esp_err_t poom_boot_policy_install(const char* path)
     }
 
     file_size = (size_t)st.st_size;
+
+    /* A game is about to replace ota_1: any web-DFU image waiting there is gone. */
+    (void)poom_secrets_set_u32(POOM_BOOT_POLICY_KEY_FW_PEND, 0U);
 
     ota_1 = poom_boot_policy_find_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_1);
     if(ota_1 == NULL)

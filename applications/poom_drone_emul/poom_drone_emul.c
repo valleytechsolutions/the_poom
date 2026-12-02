@@ -61,7 +61,10 @@ typedef struct
     int32_t lon_e7;
 } poom_drone_emul_loc_e7_t;
 
-static TaskHandle_t s_task = NULL;
+#define POOM_DRONE_EMUL_STOP_TIMEOUT_MS (3000U)
+#define POOM_DRONE_EMUL_TASK_STACK (6144U)
+
+static TaskHandle_t volatile s_task = NULL;
 static volatile bool s_running = false;
 
 static portMUX_TYPE s_cfg_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -75,8 +78,11 @@ static bool s_ble_enabled = false;
 static uint8_t s_ap_mac[6] = {0};
 static uint8_t s_send_counter = 0;
 
-static bool s_ble_active = false;
-static bool s_ble_adv_config_pending = false;
+/* BLE on/off is applied only by the TX task while running (H14), so the
+ * stack is never torn down under an in-flight advertising update. */
+static volatile bool s_ble_active = false;
+static bool s_ble_start_failed = false;
+static volatile bool s_ble_adv_config_pending = false;
 static uint8_t s_ble_msg_counter[16] = {0};
 static uint32_t s_tx_error_count = 0U;
 static esp_ble_adv_params_t s_ble_adv_params = {
@@ -523,6 +529,8 @@ static void ble_fill_random_static_addr_(esp_bd_addr_t out_addr, uint8_t mix)
  *
  * @return esp_err_t
  */
+static void ble_stop_(void);
+
 static esp_err_t ble_start_(void)
 {
     if (s_ble_active)
@@ -530,20 +538,63 @@ static esp_err_t ble_start_(void)
         return ESP_OK;
     }
 
-    ESP_ERROR_CHECK(esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT));
+    esp_err_t err = esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+    if ((err != ESP_OK) && (err != ESP_ERR_INVALID_STATE))
+    {
+        printf("[W] [%s] bt mem release failed: %s\n", POOM_DRONE_EMUL_TAG, esp_err_to_name(err));
+    }
 
-    esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_bt_controller_init(&bt_cfg));
-    ESP_ERROR_CHECK(esp_bt_controller_enable(ESP_BT_MODE_BLE));
-    ESP_ERROR_CHECK(esp_bluedroid_init());
-    ESP_ERROR_CHECK(esp_bluedroid_enable());
-    ESP_ERROR_CHECK(esp_ble_gap_register_callback(ble_gap_cb_));
+    /* Status-checked bring-up: skip steps another app already did. */
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_IDLE)
+    {
+        esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+        err = esp_bt_controller_init(&bt_cfg);
+        if (err != ESP_OK)
+        {
+            goto start_failed;
+        }
+    }
+    if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_ENABLED)
+    {
+        err = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+        if (err != ESP_OK)
+        {
+            goto start_failed;
+        }
+    }
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_UNINITIALIZED)
+    {
+        err = esp_bluedroid_init();
+        if (err != ESP_OK)
+        {
+            goto start_failed;
+        }
+    }
+    if (esp_bluedroid_get_status() != ESP_BLUEDROID_STATUS_ENABLED)
+    {
+        err = esp_bluedroid_enable();
+        if (err != ESP_OK)
+        {
+            goto start_failed;
+        }
+    }
+    err = esp_ble_gap_register_callback(ble_gap_cb_);
+    if (err != ESP_OK)
+    {
+        goto start_failed;
+    }
 
     s_ble_adv_config_pending = false;
     memset(s_ble_msg_counter, 0, sizeof(s_ble_msg_counter));
     s_ble_active = true;
 
     return ESP_OK;
+
+start_failed:
+    printf("[E] [%s] BLE start failed: %s\n", POOM_DRONE_EMUL_TAG, esp_err_to_name(err));
+    s_ble_active = true; /* let ble_stop_() unwind the partial bring-up */
+    ble_stop_();
+    return err;
 }
 
 /**
@@ -558,14 +609,27 @@ static void ble_stop_(void)
         return;
     }
 
-    (void)esp_ble_gap_stop_advertising();
-    (void)esp_bluedroid_disable();
-    (void)esp_bluedroid_deinit();
-    (void)esp_bt_controller_disable();
-    (void)esp_bt_controller_deinit();
-
+    /* Clear first so the GAP callback stops reacting during teardown. */
     s_ble_active = false;
     s_ble_adv_config_pending = false;
+
+    (void)esp_ble_gap_stop_advertising();
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
+    {
+        (void)esp_bluedroid_disable();
+    }
+    if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_INITIALIZED)
+    {
+        (void)esp_bluedroid_deinit();
+    }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED)
+    {
+        (void)esp_bt_controller_disable();
+    }
+    if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_INITED)
+    {
+        (void)esp_bt_controller_deinit();
+    }
 }
 
 /**
@@ -881,6 +945,16 @@ static void tx_task_(void *arg)
         (void)snprintf(ssid_local, sizeof(ssid_local), "%s", s_ssid);
         portEXIT_CRITICAL(&s_cfg_mux);
 
+        /* Apply BLE on/off here, serialised with the BLE TX below. */
+        if (ble_enabled && !s_ble_active && !s_ble_start_failed)
+        {
+            s_ble_start_failed = (ble_start_() != ESP_OK);
+        }
+        else if (!ble_enabled && s_ble_active)
+        {
+            ble_stop_();
+        }
+
         (void)esp_wifi_set_channel(channel, WIFI_SECOND_CHAN_NONE);
 
         const uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000ULL);
@@ -984,11 +1058,15 @@ static void tx_task_(void *arg)
                 {
                     slice_ms = 1U;
                 }
-                vTaskDelay(pdMS_TO_TICKS(slice_ms));
+                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(slice_ms));
+                if (!s_running)
+                {
+                    break;
+                }
             }
         }
 
-        if (ble_enabled)
+        if (ble_enabled && s_ble_active && s_running)
         {
             ODID_UAS_Data uas_ble;
             memset(&uas_ble, 0, sizeof(uas_ble));
@@ -1022,12 +1100,13 @@ static void tx_task_(void *arg)
             (void)ble_tx_odid_msg_(msg, ODID_MESSAGE_SIZE, 1U);
         }
 
-        if (count <= 1U)
+        if ((count <= 1U) && s_running)
         {
-            vTaskDelay(pdMS_TO_TICKS(POOM_DRONE_EMUL_TX_INTERVAL_MS));
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(POOM_DRONE_EMUL_TX_INTERVAL_MS));
         }
     }
 
+    ble_stop_();
     s_task = NULL;
     vTaskDelete(NULL);
 }
@@ -1151,13 +1230,12 @@ esp_err_t poom_drone_emul_set_ble_enabled(bool enabled)
     s_ble_enabled = enabled;
     portEXIT_CRITICAL(&s_cfg_mux);
 
-    if (enabled && s_running && !s_ble_active)
+    /* The TX task applies the change (see tx_task_); just wake it. */
+    s_ble_start_failed = false;
+    TaskHandle_t task = s_task;
+    if (s_running && (task != NULL))
     {
-        (void)ble_start_();
-    }
-    else if (!enabled && s_ble_active)
-    {
-        ble_stop_();
+        xTaskNotifyGive(task);
     }
 
     (void)save_ble_enabled_to_nvs_(enabled);
@@ -1246,20 +1324,19 @@ esp_err_t poom_drone_emul_start(const poom_drone_emul_config_t *cfg)
 
     s_send_counter = 0;
     s_tx_error_count = 0U;
+    s_ble_start_failed = false;
     s_running = true;
 
-    if (local.ble_enabled)
-    {
-        (void)ble_start_();
-    }
-
-    if (xTaskCreate(tx_task_, "poom_drone_emul", 4096, NULL, 5, &s_task) != pdPASS)
+    /* BLE (if enabled) is brought up by the TX task itself. */
+    TaskHandle_t task = NULL;
+    if (xTaskCreate(tx_task_, "poom_drone_emul", POOM_DRONE_EMUL_TASK_STACK, NULL, 5, &task) != pdPASS)
     {
         s_running = false;
+        s_task = NULL;
         (void)poom_wifi_ctrl_ap_stop();
-        ble_stop_();
         return ESP_FAIL;
     }
+    s_task = task;
 
     return ESP_OK;
 }
@@ -1272,10 +1349,23 @@ esp_err_t poom_drone_emul_stop(void)
     }
 
     s_running = false;
-    if (s_task != NULL)
+
+    /* Cooperative stop: the TX task may be inside esp_wifi_80211_tx or the
+     * BLE stack, so let it finish, tear BLE down and delete itself. */
+    TaskHandle_t task = s_task;
+    if ((task != NULL) && (task != xTaskGetCurrentTaskHandle()))
     {
-        vTaskDelete(s_task);
-        s_task = NULL;
+        xTaskNotifyGive(task);
+        const TickType_t start = xTaskGetTickCount();
+        while (s_task != NULL)
+        {
+            if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(POOM_DRONE_EMUL_STOP_TIMEOUT_MS))
+            {
+                printf("[W] [%s] timeout waiting for TX task exit\n", POOM_DRONE_EMUL_TAG);
+                return ESP_ERR_TIMEOUT;
+            }
+            vTaskDelay(pdMS_TO_TICKS(10U));
+        }
     }
 
     ble_stop_();

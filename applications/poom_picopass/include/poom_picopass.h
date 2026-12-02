@@ -38,7 +38,11 @@ typedef enum
     PoomPicopassErrAuth,
     PoomPicopassErrRead,
     PoomPicopassErrInit,
+    PoomPicopassErrCancelled,  // the cancel predicate asked to stop
 } PoomPicopassStatus;
+
+// Polled between key attempts; return true to abandon the read.
+typedef bool (*PoomPicopassCancelFn)(void* ctx);
 
 typedef struct
 {
@@ -89,6 +93,13 @@ typedef struct
 // if none match, or a select/comms error. Pre-auth blocks (CSN/config/epurse/
 // AIA) are populated even when auth fails.
 PoomPicopassStatus poom_picopass_read(PoomPicopassDump* out);
+
+// Same as poom_picopass_read, but `cancel` (may be NULL) is checked before each
+// key so a long dictionary/keygen sweep can be stopped; returns
+// PoomPicopassErrCancelled when it fires.
+PoomPicopassStatus poom_picopass_read_cancellable(PoomPicopassDump* out,
+                                                  PoomPicopassCancelFn cancel,
+                                                  void* cancel_ctx);
 
 // Format `dump` as human-readable hex lines into `buf` (returns bytes written).
 int poom_picopass_format(const PoomPicopassDump* dump, char* buf, int buf_len);

@@ -18,6 +18,7 @@
 #include "esp_timer.h"
 #include "esp_http_server.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "bsp_pong.h"
 #if POOM_WEB_ENABLE_TONE_PAGE
 #include "buzzer.h"
@@ -31,7 +32,8 @@
 #endif
 #include "sd_card.h"
 
-#define POOM_CLI_WEB_HTTP_SERVER_STACK_SIZE (4096U)
+/* POST /command runs esp_console_run() (the command itself) on this task. */
+#define POOM_CLI_WEB_HTTP_SERVER_STACK_SIZE (8192U)
 #define POOM_CLI_WEB_HTTP_SERVER_MAX_URI_HANDLERS (24U)
 #define POOM_CLI_WEB_HTTP_SERVER_MAX_OPEN_SOCKETS (3U)
 #define POOM_CLI_WEB_HTTP_SERVER_MAX_RESP_HEADERS (4U)
@@ -39,6 +41,8 @@
 #define POOM_CLI_WEB_HTTP_SERVER_RECV_TIMEOUT_S (5U)
 #define POOM_CLI_WEB_HTTP_SERVER_SEND_TIMEOUT_S (5U)
 #define POOM_CLI_WEB_COMMAND_MAX_BODY (512U)
+/* Bounded retries of httpd_req_recv() on a socket timeout before giving up. */
+#define POOM_CLI_WEB_HTTP_RECV_TIMEOUT_RETRIES (3U)
 // When WebSocket is disabled/unavailable, POST /command returns this buffer.
 // Keep it reasonably small but large enough for multi-line `help` output.
 #define POOM_CLI_WEB_HTTP_FALLBACK_TEXT_MAX_LEN (4096U)
@@ -84,6 +88,10 @@ static void* s_poom_cli_web_command_user_ctx = NULL;
 static char* s_poom_cli_web_fallback_text = NULL;
 static size_t s_poom_cli_web_fallback_text_len = 0U;
 static bool s_poom_cli_web_fallback_text_pending = false;
+/* Guards the fallback buffer: appended from the console/command context and
+ * reset/read/freed from the httpd task. */
+static SemaphoreHandle_t s_poom_cli_web_fallback_mutex = NULL;
+static StaticSemaphore_t s_poom_cli_web_fallback_mutex_buf;
 #endif
 static portMUX_TYPE s_poom_cli_web_ws_send_mux = portMUX_INITIALIZER_UNLOCKED;
 static poom_web_ws_async_send_ctx_t s_poom_cli_web_ws_send_slots[POOM_CLI_WEB_WS_TX_SLOT_COUNT] = {0};
@@ -107,6 +115,21 @@ static void poom_cli_web_http_log_heap_(const char* stage)
 
 #if !CONFIG_HTTPD_WS_SUPPORT
 
+static void poom_cli_web_fallback_lock_(void)
+{
+    /* Created on the first call, which is poom_web_http_server_start() before
+     * any handler or appender can run. */
+    if(s_poom_cli_web_fallback_mutex == NULL) {
+        s_poom_cli_web_fallback_mutex = xSemaphoreCreateMutexStatic(&s_poom_cli_web_fallback_mutex_buf);
+    }
+    (void)xSemaphoreTake(s_poom_cli_web_fallback_mutex, portMAX_DELAY);
+}
+
+static void poom_cli_web_fallback_unlock_(void)
+{
+    (void)xSemaphoreGive(s_poom_cli_web_fallback_mutex);
+}
+
 /**
  * @brief Internal helper for `poom_cli_web_fallback_free`.
  *
@@ -114,10 +137,12 @@ static void poom_cli_web_http_log_heap_(const char* stage)
  */
 static void poom_cli_web_fallback_free_(void)
 {
+    poom_cli_web_fallback_lock_();
     free(s_poom_cli_web_fallback_text);
     s_poom_cli_web_fallback_text = NULL;
     s_poom_cli_web_fallback_text_len = 0U;
     s_poom_cli_web_fallback_text_pending = false;
+    poom_cli_web_fallback_unlock_();
 }
 
 /**
@@ -127,16 +152,21 @@ static void poom_cli_web_fallback_free_(void)
  */
 static esp_err_t poom_cli_web_fallback_alloc_(void)
 {
+    char* text;
+
     poom_cli_web_fallback_free_();
 
-    s_poom_cli_web_fallback_text = malloc(POOM_CLI_WEB_HTTP_FALLBACK_TEXT_MAX_LEN);
-    if(s_poom_cli_web_fallback_text == NULL) {
+    text = malloc(POOM_CLI_WEB_HTTP_FALLBACK_TEXT_MAX_LEN);
+    if(text == NULL) {
         return ESP_ERR_NO_MEM;
     }
+    text[0] = '\0';
 
-    s_poom_cli_web_fallback_text[0] = '\0';
+    poom_cli_web_fallback_lock_();
+    s_poom_cli_web_fallback_text = text;
     s_poom_cli_web_fallback_text_len = 0U;
     s_poom_cli_web_fallback_text_pending = false;
+    poom_cli_web_fallback_unlock_();
     return ESP_OK;
 }
 
@@ -155,15 +185,20 @@ static void poom_cli_web_fallback_append_(const char* text)
         return;
     }
 
+    poom_cli_web_fallback_lock_();
+
     if(s_poom_cli_web_fallback_text == NULL) {
+        poom_cli_web_fallback_unlock_();
         return;
     }
 
     if(s_poom_cli_web_fallback_text_len >= (POOM_CLI_WEB_HTTP_FALLBACK_TEXT_MAX_LEN - 1U)) {
         s_poom_cli_web_fallback_text_pending = true;
+        poom_cli_web_fallback_unlock_();
         return;
     }
 
+    /* remain is computed under the lock so a concurrent reset cannot skew it. */
     remain = (POOM_CLI_WEB_HTTP_FALLBACK_TEXT_MAX_LEN - 1U) - s_poom_cli_web_fallback_text_len;
     add = strlen(text);
     if(add > remain) {
@@ -176,6 +211,8 @@ static void poom_cli_web_fallback_append_(const char* text)
         s_poom_cli_web_fallback_text[s_poom_cli_web_fallback_text_len] = '\0';
         s_poom_cli_web_fallback_text_pending = true;
     }
+
+    poom_cli_web_fallback_unlock_();
 }
 #endif
 
@@ -865,15 +902,29 @@ static esp_err_t poom_cli_web_http_read_body_(httpd_req_t* req, size_t max_len, 
         return ESP_ERR_NO_MEM;
     }
 
-    received = httpd_req_recv(req, payload, length);
-    if(received <= 0) {
-        free(payload);
-        return ESP_FAIL;
+    /* httpd_req_recv() may return fewer bytes than asked: loop until the whole
+     * body is in, tolerating a few socket timeouts. */
+    size_t total = 0U;
+    unsigned timeouts = 0U;
+    while(total < length) {
+        received = httpd_req_recv(req, payload + total, length - total);
+        if(received == HTTPD_SOCK_ERR_TIMEOUT) {
+            if(++timeouts > POOM_CLI_WEB_HTTP_RECV_TIMEOUT_RETRIES) {
+                free(payload);
+                return ESP_ERR_TIMEOUT;
+            }
+            continue;
+        }
+        if(received <= 0) {
+            free(payload);
+            return ESP_FAIL;
+        }
+        total += (size_t)received;
     }
 
-    payload[received] = '\0';
+    payload[total] = '\0';
     *out_body = payload;
-    *out_len = (size_t)received;
+    *out_len = total;
     return ESP_OK;
 }
 
@@ -1766,9 +1817,12 @@ static esp_err_t poom_cli_web_http_files_view_handler_(httpd_req_t* req)
 static esp_err_t poom_cli_web_http_files_upload_handler_(httpd_req_t* req) {
     char relative_file_path[POOM_CLI_WEB_FILES_REL_PATH_MAX_LEN] = {0};
     char file_path[POOM_CLI_WEB_FILES_PATH_MAX_LEN] = {0};
+    char part_path[POOM_CLI_WEB_FILES_PATH_MAX_LEN + 8U] = {0};
     char chunk[POOM_CLI_WEB_FILES_IO_CHUNK];
     FILE* file;
-    int remaining;
+    size_t remaining;
+    unsigned timeouts = 0U;
+    int written;
 
     if(req == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -1788,31 +1842,55 @@ static esp_err_t poom_cli_web_http_files_upload_handler_(httpd_req_t* req) {
         return httpd_resp_sendstr(req, "invalid path");
     }
 
-    file = fopen(file_path, "wb");
+    /* Write to a side file and only replace the target once the whole upload
+     * landed, so a failed upload never destroys the existing file. */
+    written = snprintf(part_path, sizeof(part_path), "%s.part", file_path);
+    if((written < 0) || ((size_t)written >= sizeof(part_path))) {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "invalid path");
+    }
+
+    file = fopen(part_path, "wb");
     if(file == NULL) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         return httpd_resp_sendstr(req, "cannot write file");
     }
 
     remaining = req->content_len;
-    while(remaining > 0) {
-        int recv_len = httpd_req_recv(req, chunk, (remaining > (int)sizeof(chunk)) ? (int)sizeof(chunk) : remaining);
+    while(remaining > 0U) {
+        size_t want = (remaining > sizeof(chunk)) ? sizeof(chunk) : remaining;
+        int recv_len = httpd_req_recv(req, chunk, want);
+        if((recv_len == HTTPD_SOCK_ERR_TIMEOUT) && (++timeouts <= POOM_CLI_WEB_HTTP_RECV_TIMEOUT_RETRIES)) {
+            continue;
+        }
         if(recv_len <= 0) {
             (void)fclose(file);
-            (void)remove(file_path);
+            (void)remove(part_path);
             httpd_resp_set_status(req, "400 Bad Request");
             return httpd_resp_sendstr(req, "upload failed");
         }
         if(fwrite(chunk, 1U, (size_t)recv_len, file) != (size_t)recv_len) {
             (void)fclose(file);
-            (void)remove(file_path);
+            (void)remove(part_path);
             httpd_resp_set_status(req, "500 Internal Server Error");
             return httpd_resp_sendstr(req, "write failed");
         }
-        remaining -= recv_len;
+        remaining -= (size_t)recv_len;
     }
 
-    (void)fclose(file);
+    if(fclose(file) != 0) {
+        (void)remove(part_path);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "write failed");
+    }
+
+    /* FatFs rename() does not overwrite, so drop the old file first. */
+    (void)remove(file_path);
+    if(rename(part_path, file_path) != 0) {
+        (void)remove(part_path);
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        return httpd_resp_sendstr(req, "write failed");
+    }
     return httpd_resp_sendstr(req, "OK");
 }
 
@@ -2179,7 +2257,9 @@ static esp_err_t poom_cli_web_http_command_handler_(httpd_req_t* req) {
         return httpd_resp_sendstr(req, "empty command");
     }
 #if !CONFIG_HTTPD_WS_SUPPORT
+    poom_cli_web_fallback_lock_();
     if(s_poom_cli_web_fallback_text == NULL) {
+        poom_cli_web_fallback_unlock_();
         free(payload);
         httpd_resp_set_status(req, "500 Internal Server Error");
         return httpd_resp_sendstr(req, "fallback unavailable");
@@ -2187,6 +2267,7 @@ static esp_err_t poom_cli_web_http_command_handler_(httpd_req_t* req) {
     s_poom_cli_web_fallback_text_pending = false;
     s_poom_cli_web_fallback_text[0] = '\0';
     s_poom_cli_web_fallback_text_len = 0U;
+    poom_cli_web_fallback_unlock_();
 #endif
 
     if(s_poom_cli_web_command_cb != NULL) {
@@ -2200,8 +2281,21 @@ static esp_err_t poom_cli_web_http_command_handler_(httpd_req_t* req) {
 #if CONFIG_HTTPD_WS_SUPPORT
     return httpd_resp_sendstr(req, "OK");
 #else
-    if(s_poom_cli_web_fallback_text_pending) {
-        return httpd_resp_sendstr(req, s_poom_cli_web_fallback_text);
+    {
+        /* Copy under the lock; do not hold it across the (slow) socket send. */
+        char* reply = NULL;
+
+        poom_cli_web_fallback_lock_();
+        if(s_poom_cli_web_fallback_text_pending && (s_poom_cli_web_fallback_text != NULL)) {
+            reply = strdup(s_poom_cli_web_fallback_text);
+        }
+        poom_cli_web_fallback_unlock_();
+
+        if(reply != NULL) {
+            err = httpd_resp_sendstr(req, reply);
+            free(reply);
+            return err;
+        }
     }
     return httpd_resp_sendstr(req, "OK");
 #endif

@@ -45,6 +45,12 @@ bool poom_midi_player_is_playing(void);
  */
 void poom_midi_player_update(uint32_t now_ms);
 
+/**
+ * @brief Stops playback and ends the player task (it is recreated on the
+ *        next play). Call when leaving an app that used the player.
+ */
+void poom_midi_player_deinit(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -7,6 +7,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_err.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -41,7 +43,11 @@ void poom_ble_tracker_register_scan_callback(poom_ble_tracker_scan_cb_t cb);
  * @brief Start BLE tracker scanning pipeline.
  * @return esp_err_t
  */
-void poom_ble_tracker_start(void);
+/**
+ * @brief Start BLE tracker scanning.
+ * @return ESP_OK on success, or the BLE client start error.
+ */
+esp_err_t poom_ble_tracker_start(void);
 
 /**
  * @brief Stop BLE tracker scanning pipeline.

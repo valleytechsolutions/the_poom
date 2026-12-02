@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
 #include <errno.h>
@@ -16,9 +17,12 @@
 #include "input_events.h"
 #include "poom_sbus.h"
 #include "sd_card.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "ble_midi.h"
 #include "poom_midi_player.h"
+#include "poom_midi_ble_out.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 #define POOM_MIDI_BLE_SBUS_TOPIC_CONNECTED "ble/midi/connected"
@@ -37,6 +41,12 @@
 #define POOM_MIDI_HARMONY_DIR "/sdcard/harmonies"
 #define POOM_MIDI_HARMONY_FILES_MAX (12U)
 #define POOM_MIDI_HARMONY_FILE_NAME_MAX (28U)
+#define POOM_MIDI_HARMONY_FILE_BUF_SIZE (2048U)
+
+/* File load + cJSON parse + BLE MIDI calls run here, not in the sbus
+ * callback (4 KB dispatcher stack). */
+#define POOM_MIDI_HARMONY_TASK_STACK (6144U)
+#define POOM_MIDI_HARMONY_TASK_PRIO (4U)
 
 static bool s_active = false;
 static bool s_buttons_subscribed = false;
@@ -48,6 +58,10 @@ static uint8_t s_files_len = 0U;
 static uint8_t s_file_index = 0U;
 static bool s_loop = true;
 static char s_last_error[22] = "-";
+static TaskHandle_t s_task = NULL;
+static volatile bool s_req_exit = false;
+static volatile bool s_req_play = false;
+static volatile bool s_req_stop = false;
 
 static void menu_midi_harmony_on_button_(const poom_sbus_msg_t *msg, void *user);
 static void menu_midi_harmony_on_ble_(const poom_sbus_msg_t *msg, void *user);
@@ -232,20 +246,29 @@ static bool menu_midi_harmony_load_selected_file_(void)
     }
     (void)snprintf(path, sizeof(path), "%s/%s", POOM_MIDI_HARMONY_DIR, s_files[s_file_index]);
 
+    char *buf = malloc(POOM_MIDI_HARMONY_FILE_BUF_SIZE);
+    if (buf == NULL)
+    {
+        (void)snprintf(s_last_error, sizeof(s_last_error), "NOMEM");
+        return false;
+    }
+
     FILE *f = fopen(path, "rb");
     if (f == NULL)
     {
+        free(buf);
         (void)snprintf(s_last_error, sizeof(s_last_error), "NOFILE");
         return false;
     }
 
-    char buf[2048];
-    size_t n = fread(buf, 1, sizeof(buf) - 1U, f);
+    size_t n = fread(buf, 1, POOM_MIDI_HARMONY_FILE_BUF_SIZE - 1U, f);
     fclose(f);
     buf[n] = '\0';
 
     char err[32] = {0};
-    if (!poom_midi_player_load_json(buf, n, err, sizeof(err)))
+    const bool ok = poom_midi_player_load_json(buf, n, err, sizeof(err));
+    free(buf);
+    if (!ok)
     {
         (void)snprintf(s_last_error, sizeof(s_last_error), "BADJSON");
         return false;
@@ -264,8 +287,6 @@ static void menu_midi_harmony_exit_(void)
 {
     s_active = false;
 
-    poom_midi_player_stop();
-
     if (s_buttons_subscribed)
     {
         (void)poom_sbus_unsubscribe_cb("input/button", menu_midi_harmony_on_button_, "menu_midi_harmony");
@@ -278,8 +299,65 @@ static void menu_midi_harmony_exit_(void)
         s_ble_subscribed = false;
     }
 
+    /* Stop playback, end the player task and stop BLE MIDI advertising. */
+    poom_midi_player_deinit();
+    poom_midi_ble_out_deinit();
+
     const uint8_t token = 1;
     (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+}
+
+/**
+ * @brief Wakes the menu task to process pending requests and redraw.
+ */
+static void menu_midi_harmony_wake_(void)
+{
+    TaskHandle_t task = s_task;
+    if (task != NULL)
+    {
+        xTaskNotifyGive(task);
+    }
+}
+
+/**
+ * @brief Menu task: runs the slow work requested by the button callback.
+ */
+static void menu_midi_harmony_task_(void *arg)
+{
+    (void)arg;
+
+    for (;;)
+    {
+        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+        if (s_req_exit)
+        {
+            s_req_exit = false;
+            menu_midi_harmony_exit_();
+            break;
+        }
+
+        if (s_req_stop)
+        {
+            s_req_stop = false;
+            poom_midi_player_stop();
+        }
+
+        if (s_req_play)
+        {
+            s_req_play = false;
+            if (menu_midi_harmony_load_selected_file_())
+            {
+                poom_midi_player_set_loop(s_loop);
+                poom_midi_player_play();
+            }
+        }
+
+        menu_midi_harmony_render_();
+    }
+
+    s_task = NULL;
+    vTaskDelete(NULL);
 }
 
 /**
@@ -306,7 +384,7 @@ static void menu_midi_harmony_on_ble_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
     s_ble_connected = connected;
-    menu_midi_harmony_render_();
+    menu_midi_harmony_wake_();
 }
 
 /**
@@ -337,7 +415,8 @@ static void menu_midi_harmony_on_button_(const poom_sbus_msg_t *msg, void *user)
 
     if (ev.button == BUTTON_B)
     {
-        menu_midi_harmony_exit_();
+        s_req_exit = true;
+        menu_midi_harmony_wake_();
         return;
     }
 
@@ -363,17 +442,11 @@ static void menu_midi_harmony_on_button_(const poom_sbus_msg_t *msg, void *user)
         {
             if (inc)
             {
-                if (!menu_midi_harmony_load_selected_file_())
-                {
-                    menu_midi_harmony_render_();
-                    return;
-                }
-                poom_midi_player_set_loop(s_loop);
-                poom_midi_player_play();
+                s_req_play = true;
             }
             else
             {
-                poom_midi_player_stop();
+                s_req_stop = true;
             }
         }
         else if (s_selected_row == 1U)
@@ -397,7 +470,7 @@ static void menu_midi_harmony_on_button_(const poom_sbus_msg_t *msg, void *user)
         }
     }
 
-    menu_midi_harmony_render_();
+    menu_midi_harmony_wake_();
 }
 
 void menu_midi_harmony_init(void)
@@ -408,6 +481,9 @@ void menu_midi_harmony_init(void)
     s_loop = true;
     s_last_error[0] = '-';
     s_last_error[1] = '\0';
+    s_req_exit = false;
+    s_req_play = false;
+    s_req_stop = false;
 
     if (!s_buttons_subscribed)
     {
@@ -429,4 +505,16 @@ void menu_midi_harmony_init(void)
     menu_midi_harmony_scan_files_();
 
     menu_midi_harmony_render_();
+
+    if ((s_task == NULL) &&
+        (xTaskCreate(menu_midi_harmony_task_,
+                     "menu_midi_harm",
+                     POOM_MIDI_HARMONY_TASK_STACK,
+                     NULL,
+                     POOM_MIDI_HARMONY_TASK_PRIO,
+                     &s_task) != pdPASS))
+    {
+        s_task = NULL;
+        menu_midi_harmony_exit_();
+    }
 }

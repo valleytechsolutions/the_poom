@@ -27,13 +27,13 @@
 #define POOM_SNIFFER_DEVICE_HOP_MS (400U)
 #define POOM_SNIFFER_DEVICE_SEEN_CAPACITY (64U)
 #define POOM_SNIFFER_DEVICE_REPRINT_MS (3000U)
-#define POOM_SNIFFER_DEVICE_WIFI_RETRY_MAX (10U)
-#define POOM_SNIFFER_DEVICE_WIFI_WAIT_IP_MS (4000U)
+#define POOM_SNIFFER_DEVICE_WIFI_RETRY_MAX (1U)
+#define POOM_SNIFFER_DEVICE_WIFI_WAIT_IP_MS (1500U)
 #define POOM_SNIFFER_DEVICE_WIFI_POLL_MS (200U)
 #define POOM_SNIFFER_DEVICE_WIFI_SSID_MAX (33U)
 #define POOM_SNIFFER_DEVICE_WIFI_PASS_MAX (65U)
 #define POOM_SNIFFER_DEVICE_NTP_SERVER "pool.ntp.org"
-#define POOM_SNIFFER_DEVICE_NTP_WAIT_MS (10000U)
+#define POOM_SNIFFER_DEVICE_NTP_WAIT_MS (1500U)
 #define POOM_SNIFFER_DEVICE_TIME_MIN_YEAR (2024)
 #define POOM_SNIFFER_DEVICE_CAPTURE_DIR "/poom_capture_snnifer"
 #define POOM_SNIFFER_DEVICE_CAPTURE_PATH_MAX (128U)
@@ -1538,14 +1538,14 @@ esp_err_t poom_sniffer_device_start_ex(const poom_sniffer_device_config_t *cfg)
     if(status != ESP_OK)
     {
         POOM_SNIFFER_DEVICE_PRINTF_E("esp_wifi_set_channel failed: %s", esp_err_to_name(status));
-        return status;
+        goto start_fail;
     }
 
     status = esp_wifi_set_promiscuous_filter(&filter);
     if(status != ESP_OK)
     {
         POOM_SNIFFER_DEVICE_PRINTF_E("esp_wifi_set_promiscuous_filter failed: %s", esp_err_to_name(status));
-        return status;
+        goto start_fail;
     }
 
     s_poom_sniffer_device_running = true;
@@ -1572,18 +1572,16 @@ esp_err_t poom_sniffer_device_start_ex(const poom_sniffer_device_config_t *cfg)
     status = esp_wifi_set_promiscuous_rx_cb(poom_sniffer_device_promiscuous_cb_);
     if(status != ESP_OK)
     {
-        s_poom_sniffer_device_running = false;
         POOM_SNIFFER_DEVICE_PRINTF_E("esp_wifi_set_promiscuous_rx_cb failed: %s", esp_err_to_name(status));
-        return status;
+        goto start_fail;
     }
 
     status = esp_wifi_set_promiscuous(true);
     if(status != ESP_OK)
     {
         (void)esp_wifi_set_promiscuous_rx_cb(NULL);
-        s_poom_sniffer_device_running = false;
         POOM_SNIFFER_DEVICE_PRINTF_E("esp_wifi_set_promiscuous(true) failed: %s", esp_err_to_name(status));
-        return status;
+        goto start_fail;
     }
 
     if((s_poom_sniffer_device_cfg.channel == 0U) &&
@@ -1596,19 +1594,8 @@ esp_err_t poom_sniffer_device_start_ex(const poom_sniffer_device_config_t *cfg)
     {
         (void)esp_wifi_set_promiscuous(false);
         (void)esp_wifi_set_promiscuous_rx_cb(NULL);
-        s_poom_sniffer_device_running = false;
-        s_poom_sniffer_device_stop_requested = true;
-        if(s_poom_sniffer_device_capture_task != NULL)
-        {
-            vTaskDelete(s_poom_sniffer_device_capture_task);
-            s_poom_sniffer_device_capture_task = NULL;
-        }
-        if(s_poom_sniffer_device_capture_queue != NULL)
-        {
-            vQueueDelete(s_poom_sniffer_device_capture_queue);
-            s_poom_sniffer_device_capture_queue = NULL;
-        }
-        return ESP_ERR_NO_MEM;
+        status = ESP_ERR_NO_MEM;
+        goto start_fail;
     }
 
     if(s_poom_sniffer_device_sd_ready)
@@ -1618,6 +1605,35 @@ esp_err_t poom_sniffer_device_start_ex(const poom_sniffer_device_config_t *cfg)
 
     POOM_SNIFFER_DEVICE_PRINTF_I("Sniffer started");
     return ESP_OK;
+
+start_fail:
+    /* Single cleanup path for every start error: cooperatively stop the
+     * capture task (it may hold an open FILE), free the queue only once it has
+     * exited, then tear the radio down. */
+    s_poom_sniffer_device_running = false;
+    s_poom_sniffer_device_stop_requested = true;
+    {
+        uint32_t wait_ms = 0U;
+        while((s_poom_sniffer_device_capture_task != NULL) &&
+              (wait_ms < POOM_SNIFFER_DEVICE_CAPTURE_STOP_WAIT_MS))
+        {
+            vTaskDelay(pdMS_TO_TICKS(POOM_SNIFFER_DEVICE_CAPTURE_STOP_POLL_MS));
+            wait_ms += POOM_SNIFFER_DEVICE_CAPTURE_STOP_POLL_MS;
+        }
+    }
+    if(s_poom_sniffer_device_capture_task != NULL)
+    {
+        POOM_SNIFFER_DEVICE_PRINTF_E("capture task did not exit during start cleanup");
+    }
+    else if(s_poom_sniffer_device_capture_queue != NULL)
+    {
+        vQueueDelete(s_poom_sniffer_device_capture_queue);
+        s_poom_sniffer_device_capture_queue = NULL;
+    }
+    s_poom_sniffer_device_sd_ready = false;
+    s_poom_sniffer_device_capture_file_path[0] = '\0';
+    (void)poom_wifi_ctrl_deinit();
+    return status;
 }
 
 esp_err_t poom_sniffer_device_start(void)
@@ -1648,12 +1664,26 @@ esp_err_t poom_sniffer_device_stop(void)
     (void)esp_wifi_set_promiscuous(false);
     (void)esp_wifi_set_promiscuous_rx_cb(NULL);
 
+    /* Cooperative: the hop task checks s_poom_sniffer_device_running and
+     * self-deletes; it may be inside esp_wifi_set_channel, so never force it. */
     if(s_poom_sniffer_device_hop_task != NULL)
     {
-        vTaskDelete(s_poom_sniffer_device_hop_task);
-        s_poom_sniffer_device_hop_task = NULL;
+        uint32_t hop_wait_ms = 0U;
+        const uint32_t hop_wait_max_ms = POOM_SNIFFER_DEVICE_HOP_MS + 300U;
+        while((s_poom_sniffer_device_hop_task != NULL) && (hop_wait_ms < hop_wait_max_ms))
+        {
+            vTaskDelay(pdMS_TO_TICKS(POOM_SNIFFER_DEVICE_CAPTURE_STOP_POLL_MS));
+            hop_wait_ms += POOM_SNIFFER_DEVICE_CAPTURE_STOP_POLL_MS;
+        }
+        if(s_poom_sniffer_device_hop_task != NULL)
+        {
+            POOM_SNIFFER_DEVICE_PRINTF_E("hop task did not exit in time");
+        }
     }
 
+    /* Cooperative: the capture task drains the queue, closes its FILE and
+     * self-deletes once stop_requested is set and the queue is empty. Never
+     * force-delete it -- that would leak the open FILE and SD buffers. */
     if(s_poom_sniffer_device_capture_task != NULL)
     {
         while((s_poom_sniffer_device_capture_task != NULL) &&
@@ -1665,25 +1695,28 @@ esp_err_t poom_sniffer_device_stop(void)
 
         if(s_poom_sniffer_device_capture_task != NULL)
         {
-            vTaskDelete(s_poom_sniffer_device_capture_task);
-            s_poom_sniffer_device_capture_task = NULL;
+            POOM_SNIFFER_DEVICE_PRINTF_E("capture task did not exit in time; keeping its queue");
         }
     }
 
-    while((s_poom_sniffer_device_capture_queue != NULL) &&
-          (xQueueReceive(s_poom_sniffer_device_capture_queue, &pending_item, 0) == pdTRUE))
+    /* Only touch the queue once the capture task has definitely exited. */
+    if(s_poom_sniffer_device_capture_task == NULL)
     {
-        char line[POOM_SNIFFER_DEVICE_CAPTURE_DATA_MAX];
-        if(poom_sniffer_device_format_capture_line_(&pending_item, line, sizeof(line)) == ESP_OK)
+        while((s_poom_sniffer_device_capture_queue != NULL) &&
+              (xQueueReceive(s_poom_sniffer_device_capture_queue, &pending_item, 0) == pdTRUE))
         {
-            (void)sd_card_append_to_file(s_poom_sniffer_device_capture_file_path, line);
+            char line[POOM_SNIFFER_DEVICE_CAPTURE_DATA_MAX];
+            if(poom_sniffer_device_format_capture_line_(&pending_item, line, sizeof(line)) == ESP_OK)
+            {
+                (void)sd_card_append_to_file(s_poom_sniffer_device_capture_file_path, line);
+            }
         }
-    }
 
-    if(s_poom_sniffer_device_capture_queue != NULL)
-    {
-        vQueueDelete(s_poom_sniffer_device_capture_queue);
-        s_poom_sniffer_device_capture_queue = NULL;
+        if(s_poom_sniffer_device_capture_queue != NULL)
+        {
+            vQueueDelete(s_poom_sniffer_device_capture_queue);
+            s_poom_sniffer_device_capture_queue = NULL;
+        }
     }
 
     s_poom_sniffer_device_sd_ready = false;

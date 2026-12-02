@@ -10,6 +10,7 @@
 #include "cli.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -17,6 +18,7 @@
 #include "freertos/task.h"
 
 #include "esp_console.h"
+#include "esp_stdio.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "linenoise/linenoise.h"
@@ -71,9 +73,15 @@ static const char* POOM_CLI_TAG = "poom_console";
 #define PROMPT_STR "poom"
 
 static ctrl_c_callback_t ctrl_c_callback = NULL;
-static bool console_paused = false;
+static volatile bool console_paused = false;
 static bool console_active = false;
-static esp_console_repl_t *s_console_repl = NULL;
+static bool s_console_ready = false;
+static bool s_console_owner = false;
+static bool s_console_io_installed = false;
+#define POOM_CLI_HISTORY_LEN 32
+#define POOM_CLI_PAUSE_WAIT_MS 2000
+static volatile bool s_console_cmd_running = false;
+static TaskHandle_t volatile s_console_task = NULL;
 static void (*s_registrar_cmds_fn)(void) = NULL;
 
 void poom_console_register_ctrl_c_handler(ctrl_c_callback_t callback) {
@@ -120,7 +128,7 @@ static void initialize_nvs(void) {
  * @return void
  */
 static void initialize_console(void) {
-  if (s_console_repl != NULL) {
+  if (s_console_ready) {
     return;
   }
 
@@ -129,13 +137,34 @@ static void initialize_console(void) {
 
   setvbuf(stdin, NULL, _IONBF, 0);
 
-  esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
-  repl_config.prompt = "poom>";
+  /* Set the console up directly instead of through esp_console_new_repl_*():
+   * that helper spawns a REPL task we never start (4 KB leaked forever) and
+   * aborts via ESP_ERROR_CHECK when POOM WEB already initialised esp_console,
+   * which rebooted the POOM on BEAST > CLI after using POOM WEB. */
+  esp_console_config_t console_config = ESP_CONSOLE_CONFIG_DEFAULT();
+#if CONFIG_LOG_COLORS
+  console_config.hint_color = atoi(LOG_COLOR_CYAN);
+#else
+  console_config.hint_color = -1;
+#endif
+  const esp_err_t init_err = esp_console_init(&console_config);
+  if (init_err == ESP_OK) {
+    s_console_owner = true;
+  } else if (init_err == ESP_ERR_INVALID_STATE) {
+    s_console_owner = false; /* shared with POOM WEB: reuse, never deinit */
+  } else {
+    POOM_CLI_PRINTF_E("esp_console_init failed: %s", esp_err_to_name(init_err));
+    return;
+  }
 
-  esp_console_dev_usb_serial_jtag_config_t usbjtag_config =
-      ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
-  ESP_ERROR_CHECK(esp_console_new_repl_usb_serial_jtag(&usbjtag_config,
-                                                       &repl_config, &s_console_repl));
+  linenoiseSetMultiLine(1);
+  linenoiseSetCompletionCallback(&esp_console_get_completion);
+  linenoiseSetHintsCallback((linenoiseHintsCallback *)&esp_console_get_hint);
+  (void)linenoiseSetMaxLineLen(console_config.max_cmdline_length);
+  (void)linenoiseHistorySetMaxLen(POOM_CLI_HISTORY_LEN);
+
+  s_console_io_installed = (esp_stdio_install_io_driver() == ESP_OK);
+  s_console_ready = true;
 }
 
 /**
@@ -145,13 +174,24 @@ static void initialize_console(void) {
  */
 static void deinitialize_console(void)
 {
-    if (s_console_repl == NULL)
+    if (!s_console_ready)
     {
         return;
     }
 
-    (void)s_console_repl->del(s_console_repl);
-    s_console_repl = NULL;
+    fflush(stdout);
+    linenoiseHistoryFree();
+    if (s_console_owner)
+    {
+        (void)esp_console_deinit();
+        s_console_owner = false;
+    }
+    if (s_console_io_installed)
+    {
+        esp_stdio_uninstall_io_driver();
+        s_console_io_installed = false;
+    }
+    s_console_ready = false;
 }
 
 /**
@@ -224,7 +264,10 @@ restart:
     }
 
     int ret;
+    s_console_task = xTaskGetCurrentTaskHandle();
+    s_console_cmd_running = true;
     esp_err_t err = esp_console_run(line, &ret);
+    s_console_cmd_running = false;
     if (err == ESP_ERR_NOT_FOUND) {
       printf("Command not found\n");
     } else if (err == ESP_ERR_INVALID_ARG) {
@@ -270,6 +313,18 @@ void poom_console_begin(void (*registrar_cmds_fn)(void)) {
 void poom_console_pause(void) {
   if (!console_paused) {
     console_paused = true;
+    /* A running command's argv points into the console line buffer that
+     * esp_console_deinit() frees: let it finish first (bounded). */
+    if (xTaskGetCurrentTaskHandle() != s_console_task) {
+      TickType_t waited = 0;
+      while (s_console_cmd_running && (waited < pdMS_TO_TICKS(POOM_CLI_PAUSE_WAIT_MS))) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        waited += pdMS_TO_TICKS(10);
+      }
+      if (s_console_cmd_running) {
+        POOM_CLI_PRINTF_E("console command still running, pausing anyway");
+      }
+    }
     POOM_CLI_PRINTF_I("Console paused");
     printf("\n[Console paused - UART Bridge mode active]\n");
     fflush(stdout);

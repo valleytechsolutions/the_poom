@@ -45,8 +45,12 @@ static TaskHandle_t s_poom_wifi_attacks_task_rogue_ap = NULL;
 static TaskHandle_t s_poom_wifi_attacks_task_targeted = NULL;
 
 static bool s_poom_wifi_attacks_broadcast_running = false;
-static bool s_poom_wifi_attacks_rogue_ap_running = false;
+static volatile bool s_poom_wifi_attacks_rogue_ap_running = false;
 static bool s_poom_wifi_attacks_targeted_running = false;
+
+/* Bumped on every stop_all / new rogue session so a task that outlives its
+ * session never tears down (captive stop / AP MAC restore) a newer one. */
+static volatile uint32_t s_poom_wifi_attacks_rogue_generation = 0U;
 
 static const uint8_t s_poom_wifi_attacks_deauth_frame_default[] = {
     0xc0, 0x00, 0x3a, 0x01,
@@ -59,6 +63,7 @@ static const uint8_t s_poom_wifi_attacks_deauth_frame_default[] = {
 typedef struct
 {
     wifi_ap_record_t ap;
+    uint32_t generation;
 } poom_wifi_attacks_task_param_t;
 
 typedef struct
@@ -548,6 +553,8 @@ static void poom_wifi_attacks_rogue_ap_attack_task_(void *param)
 {
     const poom_wifi_attacks_task_param_t task_param = *(poom_wifi_attacks_task_param_t *)param;
     const wifi_ap_record_t ap = task_param.ap;
+    const uint32_t my_generation = task_param.generation;
+    const TaskHandle_t self = xTaskGetCurrentTaskHandle();
     esp_err_t error;
     POOM_PRINTF_I("Starting rogue captive portal: SSID=%s, channel=%d", ap.ssid, ap.primary);
 
@@ -579,15 +586,28 @@ static void poom_wifi_attacks_rogue_ap_attack_task_(void *param)
     }
 
     s_poom_wifi_attacks_rogue_ap_running = true;
-    while(s_poom_wifi_attacks_rogue_ap_running)
+    while(s_poom_wifi_attacks_rogue_ap_running &&
+          (my_generation == s_poom_wifi_attacks_rogue_generation))
     {
-        vTaskDelay(pdMS_TO_TICKS(10000));
+        /* Wake immediately on stop_all's notify instead of sleeping the full
+         * 10 s, so teardown is bounded. */
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
     }
 
     POOM_PRINTF_I("Rogue AP attack stopped");
-    poom_wifi_captive_stop();
-    (void)poom_wifi_ctrl_restore_ap_mac();
-    s_poom_wifi_attacks_task_rogue_ap = NULL;
+
+    /* Only tear down if this task still owns the current session; a newer
+     * session may already be running with its own captive/AP MAC. */
+    if(my_generation == s_poom_wifi_attacks_rogue_generation)
+    {
+        poom_wifi_captive_stop();
+        (void)poom_wifi_ctrl_restore_ap_mac();
+    }
+
+    if(s_poom_wifi_attacks_task_rogue_ap == self)
+    {
+        s_poom_wifi_attacks_task_rogue_ap = NULL;
+    }
     vTaskDelete(NULL);
 }
 
@@ -602,6 +622,15 @@ void poom_wifi_attacks_stop(void)
     s_poom_wifi_attacks_broadcast_running = false;
     s_poom_wifi_attacks_rogue_ap_running = false;
     s_poom_wifi_attacks_targeted_running = false;
+
+    /* Wake the rogue task out of its notify-wait so it stops promptly. */
+    {
+        TaskHandle_t rogue = s_poom_wifi_attacks_task_rogue_ap;
+        if (rogue != NULL)
+        {
+            xTaskNotifyGive(rogue);
+        }
+    }
 }
 
 /**
@@ -657,6 +686,7 @@ void poom_wifi_attacks_handle(
                 return;
             }
 
+            task_param->generation = ++s_poom_wifi_attacks_rogue_generation;
             s_poom_wifi_attacks_rogue_ap_running = true;
             if(xTaskCreate(
                 poom_wifi_attacks_rogue_ap_attack_task_,
@@ -684,6 +714,7 @@ void poom_wifi_attacks_handle(
                 return;
             }
 
+            param_rogue->generation = ++s_poom_wifi_attacks_rogue_generation;
             s_poom_wifi_attacks_broadcast_running = true;
             s_poom_wifi_attacks_rogue_ap_running = true;
             if(xTaskCreate(
@@ -740,7 +771,18 @@ void poom_wifi_attacks_stop_all(void)
     s_poom_wifi_attacks_rogue_ap_running = false;
     s_poom_wifi_attacks_targeted_running = false;
 
-    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(1500);
+    /* Invalidate any task that outlives this call, and wake the rogue task out
+     * of its 10 s notify-wait so it exits promptly. */
+    s_poom_wifi_attacks_rogue_generation++;
+    {
+        TaskHandle_t rogue = s_poom_wifi_attacks_task_rogue_ap;
+        if (rogue != NULL)
+        {
+            xTaskNotifyGive(rogue);
+        }
+    }
+
+    const TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(2000);
     while (((s_poom_wifi_attacks_task_broadcast != NULL) ||
             (s_poom_wifi_attacks_task_rogue_ap != NULL) ||
             (s_poom_wifi_attacks_task_targeted != NULL)) &&

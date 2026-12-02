@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
 
@@ -45,6 +46,13 @@ esp_err_t poom_http_load_test_switch_target(const char *host,
  * @return void
  */
 void poom_http_load_test_stop(void);
+
+/**
+ * @brief Report whether the load test is active.
+ *
+ * @return true while running or while any worker thread is still alive.
+ */
+bool poom_http_load_test_is_running(void);
 
 #ifdef __cplusplus
 }

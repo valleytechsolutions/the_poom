@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -168,6 +169,26 @@ esp_err_t poom_boot_policy_boot_game(void);
  * @return Another `esp_err_t` if `ota_0` could not be selected before rebooting.
  */
 esp_err_t poom_return_to_base(void);
+
+/** Progress callback for poom_boot_policy_finish_fw_update(), 0..100. */
+typedef void (*poom_boot_policy_progress_cb_t)(uint8_t percent, void* user);
+
+/**
+ * @brief Records that a web-DFU image was written to ota_1.
+ *
+ * On its first boot that firmware copies itself into ota_0 (see
+ * poom_boot_policy_finish_fw_update()), so the update survives later reboots.
+ */
+esp_err_t poom_boot_policy_mark_fw_update_pending(void);
+
+/** @brief True when running from ota_1 with a web-DFU promotion pending. */
+bool poom_boot_policy_fw_update_pending(void);
+
+/**
+ * @brief Copies the running ota_1 firmware into ota_0 and makes it the boot
+ *        target. The caller restarts on ESP_OK. Takes roughly 20-40 s.
+ */
+esp_err_t poom_boot_policy_finish_fw_update(poom_boot_policy_progress_cb_t progress_cb, void* user);
 
 #ifdef __cplusplus
 }

@@ -189,6 +189,9 @@ esp_err_t poom_pcap_manager_start_stream(poom_pcap_capture_type_t capture_type);
  * @brief Append one captured packet.
  *
  * @note `type` must match the capture type used when starting the capture.
+ * @note For POOM_PCAP_CAPTURE_WIFI pass the 802.11 frame WITHOUT the 4-byte FCS
+ *       (ESP-IDF `rx_ctrl.sig_len` includes it: pass `sig_len - 4`); the
+ *       radiotap header written here does not flag an FCS.
  *
  * @param[in] packet Packet/frame bytes.
  * @param[in] len Packet length in bytes.

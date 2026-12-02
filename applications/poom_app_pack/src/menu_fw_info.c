@@ -229,5 +229,13 @@ void menu_fw_info_show(void)
         }
     }
 
-    (void)xTaskCreate(menu_fw_info_task_, "menu_fw_info", MENU_FW_INFO_STACK, NULL, MENU_FW_INFO_PRIO, &s_fw_info_task);
+    if (xTaskCreate(menu_fw_info_task_, "menu_fw_info", MENU_FW_INFO_STACK, NULL, MENU_FW_INFO_PRIO, &s_fw_info_task) != pdPASS)
+    {
+        s_fw_info_task = NULL;
+        s_fw_info_active = false;
+        (void)poom_sbus_unsubscribe_cb("input/button", menu_fw_info_button_cb_, s_fw_info_sbus_user);
+        s_fw_info_buttons_subscribed = false;
+        const uint8_t token = 1U;
+        (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+    }
 }

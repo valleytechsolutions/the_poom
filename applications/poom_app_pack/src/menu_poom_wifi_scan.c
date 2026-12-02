@@ -71,15 +71,15 @@
 #endif
 
 #ifndef BUTTON_LONG_PRESS_START
-#define BUTTON_LONG_PRESS_START (6U)
+#define BUTTON_LONG_PRESS_START (7U) /* iot_button enum value */
 #endif
 
 #ifndef BUTTON_LONG_PRESS_HOLD
-#define BUTTON_LONG_PRESS_HOLD (7U)
+#define BUTTON_LONG_PRESS_HOLD (8U)
 #endif
 
 #ifndef BUTTON_LONG_PRESS_UP
-#define BUTTON_LONG_PRESS_UP (8U)
+#define BUTTON_LONG_PRESS_UP (9U)
 #endif
 
 typedef struct
@@ -104,6 +104,8 @@ static bool s_menu_poom_wifi_scan_buttons_subscribed = false;
 static bool s_menu_poom_wifi_scan_exit_requested = false;
 static bool s_menu_poom_wifi_scan_scan_request_pending = false;
 static bool s_menu_poom_wifi_scan_connect_request_pending = false;
+/* Save confirm does an NVS write: serviced on the task, not the sbus cb. */
+static volatile bool s_menu_poom_wifi_scan_save_request_pending = false;
 static TaskHandle_t s_menu_poom_wifi_scan_status_task = NULL;
 static portMUX_TYPE s_menu_poom_wifi_scan_task_lock = portMUX_INITIALIZER_UNLOCKED;
 static char s_menu_poom_wifi_scan_sbus_user[] = "menu_poom_wifi_scan";
@@ -849,6 +851,7 @@ static esp_err_t menu_poom_wifi_scan_exit_(void)
     s_menu_poom_wifi_scan_exit_requested = false;
     s_menu_poom_wifi_scan_scan_request_pending = false;
     s_menu_poom_wifi_scan_connect_request_pending = false;
+    s_menu_poom_wifi_scan_save_request_pending = false;
 
     portENTER_CRITICAL(&s_menu_poom_wifi_scan_task_lock);
     if((s_menu_poom_wifi_scan_status_task != NULL) &&
@@ -943,7 +946,7 @@ static void menu_poom_wifi_scan_button_cb_(const poom_sbus_msg_t *msg, void *use
             else if(s_menu_poom_wifi_scan_state == MENU_POOM_WIFI_SCAN_STATE_ASK_SAVE)
             {
                 s_menu_poom_wifi_scan_save_yes_selected = false;
-                menu_poom_wifi_scan_handle_save_confirm_();
+                s_menu_poom_wifi_scan_save_request_pending = true;
             }
             else if(s_menu_poom_wifi_scan_status_task == NULL)
             {
@@ -1000,7 +1003,7 @@ static void menu_poom_wifi_scan_button_cb_(const poom_sbus_msg_t *msg, void *use
                 }
                 else if(button_msg.button == BTN_A)
                 {
-                    menu_poom_wifi_scan_handle_save_confirm_();
+                    s_menu_poom_wifi_scan_save_request_pending = true;
                 }
                 break;
 
@@ -1021,7 +1024,8 @@ static void menu_poom_wifi_scan_button_cb_(const poom_sbus_msg_t *msg, void *use
 
         if(s_menu_poom_wifi_scan_state == MENU_POOM_WIFI_SCAN_STATE_ASK_SAVE)
         {
-            menu_poom_wifi_scan_handle_save_confirm_();
+            s_menu_poom_wifi_scan_save_request_pending = true;
+            menu_poom_wifi_scan_wake_worker_();
             return;
         }
 
@@ -1067,14 +1071,21 @@ static void menu_poom_wifi_scan_status_task_(void *task_arg)
             }
         }
 
+        if(s_menu_poom_wifi_scan_save_request_pending)
+        {
+            s_menu_poom_wifi_scan_save_request_pending = false;
+            menu_poom_wifi_scan_handle_save_confirm_();
+        }
+
         if(s_menu_poom_wifi_scan_connect_request_pending)
         {
             esp_err_t status;
 
             s_menu_poom_wifi_scan_connect_request_pending = false;
-            printf("[I] [menu_poom_wifi_scan] connect ssid='%s' pw='%s'\n",
+            /* Never log the password; its length is enough for debugging. */
+            printf("[I] [menu_poom_wifi_scan] connect ssid='%s' pw_len=%u\n",
                    s_menu_poom_wifi_scan_selected_ssid,
-                   (s_menu_poom_wifi_scan_password_len > 0U) ? s_menu_poom_wifi_scan_password : "");
+                   (unsigned)s_menu_poom_wifi_scan_password_len);
             status = poom_wifi_ctrl_sta_connect(
                 s_menu_poom_wifi_scan_selected_ssid,
                 (s_menu_poom_wifi_scan_password_len > 0U) ? s_menu_poom_wifi_scan_password : NULL);
@@ -1124,6 +1135,7 @@ void menu_poom_wifi_scan_show(void)
     s_menu_poom_wifi_scan_exit_requested = false;
     s_menu_poom_wifi_scan_scan_request_pending = true;
     s_menu_poom_wifi_scan_connect_request_pending = false;
+    s_menu_poom_wifi_scan_save_request_pending = false;
     s_menu_poom_wifi_scan_state = MENU_POOM_WIFI_SCAN_STATE_SCANNING;
     s_menu_poom_wifi_scan_selected_ap = 0U;
     s_menu_poom_wifi_scan_ap_window_start = 0U;

@@ -40,8 +40,11 @@
 #endif
 
 #define I2C_GLITCH_IGNORE_COUNT        (7U)
-#define I2C_SCAN_FIRST_ADDRESS         (0x01U)
-#define I2C_SCAN_LAST_ADDRESS          (0x7EU)
+/* 7-bit range minus reserved addresses; short per-probe timeout and per-probe
+ * locking so a scan never stalls the shared OLED/NFC bus for long. */
+#define I2C_SCAN_FIRST_ADDRESS         (0x08U)
+#define I2C_SCAN_LAST_ADDRESS          (0x77U)
+#define I2C_SCAN_PROBE_TIMEOUT_MS      (20)
 #define I2C_TX_COMMAND_BYTES           (1U)
 #define I2C_TX_DATA_BUFFER_BYTES       (512U)
 #define I2C_TX_ACCUM_BUFFER_SIZE       (I2C_TX_COMMAND_BYTES + I2C_TX_DATA_BUFFER_BYTES)
@@ -353,10 +356,11 @@ void i2c_scan_devices(uint8_t **found_addresses, size_t *num_addresses)
         return;
     }
 
-    i2c_lock();
     for (address = I2C_SCAN_FIRST_ADDRESS; address <= I2C_SCAN_LAST_ADDRESS; address++)
     {
-        esp_err_t err = i2c_master_probe(s_i2c_bus, address, i2c_timeout_ticks_());
+        i2c_lock();
+        esp_err_t err = i2c_master_probe(s_i2c_bus, address, I2C_SCAN_PROBE_TIMEOUT_MS);
+        i2c_unlock();
         if (err == ESP_OK)
         {
             uint8_t *tmp = (uint8_t *)realloc(*found_addresses, (*num_addresses + 1U) * sizeof(uint8_t));
@@ -375,7 +379,6 @@ void i2c_scan_devices(uint8_t **found_addresses, size_t *num_addresses)
             I2C_PRINTF_D("found I2C address 0x%02X", address);
         }
     }
-    i2c_unlock();
 
     I2C_PRINTF_I("scan completed, %u devices found", (unsigned)*num_addresses);
 }

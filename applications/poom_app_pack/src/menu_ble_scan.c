@@ -21,7 +21,7 @@
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
 #define MENU_BLE_SCAN_REFRESH_MS (250U)
-#define MENU_BLE_SCAN_STACK (3072U)
+#define MENU_BLE_SCAN_STACK (4096U) /* runs Bluedroid init/deinit */
 #define MENU_BLE_SCAN_PRIO (4U)
 
 #ifndef BUTTON_SINGLE_CLICK
@@ -60,7 +60,10 @@ typedef enum
 
 static bool s_menu_ble_scan_active = false;
 static bool s_menu_ble_scan_buttons_subscribed = false;
-static bool s_menu_ble_scan_exit_requested = false;
+static volatile bool s_menu_ble_scan_exit_requested = false;
+/* Scan start/stop (Bluedroid init/deinit) runs in the menu task, not in the
+ * sbus button callback. */
+static volatile bool s_menu_ble_scan_toggle_requested = false;
 static TaskHandle_t s_menu_ble_scan_task = NULL;
 static char s_menu_ble_scan_sbus_user[] = "menu_ble_scan";
 static char s_menu_ble_scan_status[22] = "A:Stop B:Exit";
@@ -275,8 +278,14 @@ static void menu_ble_scan_task_(void *task_arg)
             break;
         }
 
+        if(s_menu_ble_scan_toggle_requested)
+        {
+            s_menu_ble_scan_toggle_requested = false;
+            menu_ble_scan_toggle_();
+        }
+
         (void)menu_ble_scan_draw_();
-        vTaskDelay(pdMS_TO_TICKS(MENU_BLE_SCAN_REFRESH_MS));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(MENU_BLE_SCAN_REFRESH_MS));
     }
 
     s_menu_ble_scan_task = NULL;
@@ -346,22 +355,25 @@ static void menu_ble_scan_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
 
+    TaskHandle_t task = s_menu_ble_scan_task;
+
     if(button_msg.button == BUTTON_B)
     {
-        if(s_menu_ble_scan_task == NULL)
+        s_menu_ble_scan_exit_requested = true;
+        if(task != NULL)
         {
-            (void)menu_ble_scan_exit_();
-        }
-        else
-        {
-            s_menu_ble_scan_exit_requested = true;
+            xTaskNotifyGive(task);
         }
         return;
     }
 
     if(button_msg.button == BUTTON_A)
     {
-        menu_ble_scan_toggle_();
+        s_menu_ble_scan_toggle_requested = true;
+        if(task != NULL)
+        {
+            xTaskNotifyGive(task);
+        }
         return;
     }
 
@@ -384,6 +396,7 @@ void app_ble_scan(void)
 {
     s_menu_ble_scan_active = true;
     s_menu_ble_scan_exit_requested = false;
+    s_menu_ble_scan_toggle_requested = false;
     s_menu_ble_scan_mode = BLE_SCAN_TYPE_ACTIVE;
     s_menu_ble_scan_screen = MENU_BLE_SCAN_SCREEN_SELECT_MODE;
     (void)memset(&s_menu_ble_scan_stats, 0, sizeof(s_menu_ble_scan_stats));
@@ -411,11 +424,15 @@ void app_ble_scan(void)
 
     if(s_menu_ble_scan_task == NULL)
     {
-        (void)xTaskCreate(menu_ble_scan_task_,
-                          "menu_ble_scan",
-                          MENU_BLE_SCAN_STACK,
-                          NULL,
-                          MENU_BLE_SCAN_PRIO,
-                          &s_menu_ble_scan_task);
+        if(xTaskCreate(menu_ble_scan_task_,
+                       "menu_ble_scan",
+                       MENU_BLE_SCAN_STACK,
+                       NULL,
+                       MENU_BLE_SCAN_PRIO,
+                       &s_menu_ble_scan_task) != pdPASS)
+        {
+            s_menu_ble_scan_task = NULL;
+            (void)menu_ble_scan_exit_();
+        }
     }
 }

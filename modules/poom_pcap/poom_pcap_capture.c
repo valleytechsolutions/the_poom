@@ -30,6 +30,7 @@
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/ringbuf.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
 
@@ -50,6 +51,20 @@ static poom_pcap_sniffer_mode_t s_mode = POOM_PCAP_SNIFFER_MODE_NONE;
 // =========================
 
 static poom_pcap_wifi_capture_t s_wifi_capture = POOM_PCAP_WIFI_CAPTURE_RAW;
+
+/* The promiscuous callback runs in the Wi-Fi driver task and must not block on
+ * the PCAP mutex / SD / UART: it copies frames into this ring buffer and a
+ * writer task performs poom_pcap_manager_write_packet(). */
+#define POOM_PCAP_WIFI_RB_SIZE (12U * 1024U)
+#define POOM_PCAP_WIFI_FRAME_MAX (1600U)
+#define POOM_PCAP_WIFI_WRITER_STACK (4096U)
+#define POOM_PCAP_WIFI_WRITER_PRIO (5U)
+#define POOM_PCAP_WIFI_WRITER_STOP_MS (2000U)
+
+static RingbufHandle_t s_wifi_rb = NULL;
+static TaskHandle_t s_wifi_writer_task = NULL;
+static volatile bool s_wifi_writer_run = false;
+static volatile uint32_t s_wifi_drop_count = 0U;
 
 static bool poom_pcap_wifi_get_frame_control_(const uint8_t *frame, size_t len, uint16_t *out_fc);
 static bool poom_pcap_wifi_get_llc_ethertype_(const uint8_t *frame,
@@ -1389,7 +1404,122 @@ static void poom_pcap_sniffer_wifi_promisc_cb_(void *buf, wifi_promiscuous_pkt_t
         poom_pcap_handshake_parse_eapol_(pkt->payload, len);
     }
 
-    (void)poom_pcap_manager_write_packet(pkt->payload, len, POOM_PCAP_CAPTURE_WIFI);
+    /* ESP-IDF sig_len includes the 4-byte FCS; the radiotap header written by
+     * the manager does not flag an FCS, so strip it. */
+    if (len <= 4U)
+    {
+        return;
+    }
+    size_t write_len = len - 4U;
+    if (write_len > POOM_PCAP_WIFI_FRAME_MAX)
+    {
+        write_len = POOM_PCAP_WIFI_FRAME_MAX;
+    }
+
+    RingbufHandle_t rb = s_wifi_rb;
+    void *slot = NULL;
+    if ((rb == NULL) || !s_wifi_writer_run ||
+        (xRingbufferSendAcquire(rb, &slot, write_len, 0) != pdTRUE) || (slot == NULL))
+    {
+        s_wifi_drop_count++;
+        return;
+    }
+    (void)memcpy(slot, pkt->payload, write_len);
+    (void)xRingbufferSendComplete(rb, slot);
+}
+
+/**
+ * @brief Writer task: drains the Wi-Fi ring buffer into the PCAP manager.
+ */
+static void poom_pcap_wifi_writer_task_(void *arg)
+{
+    RingbufHandle_t rb = (RingbufHandle_t)arg;
+
+    for (;;)
+    {
+        const bool running = s_wifi_writer_run;
+        size_t item_len = 0U;
+        void *item = xRingbufferReceive(rb, &item_len, running ? pdMS_TO_TICKS(100) : 0);
+        if (item == NULL)
+        {
+            if (!running)
+            {
+                break; /* stopped and drained */
+            }
+            continue;
+        }
+        if (item_len > 0U)
+        {
+            (void)poom_pcap_manager_write_packet(item, item_len, POOM_PCAP_CAPTURE_WIFI);
+        }
+        vRingbufferReturnItem(rb, item);
+    }
+
+    s_wifi_writer_task = NULL;
+    vTaskDelete(NULL);
+}
+
+static esp_err_t poom_pcap_wifi_writer_start_(void)
+{
+    if ((s_wifi_writer_task != NULL) || (s_wifi_rb != NULL))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    s_wifi_rb = xRingbufferCreate(POOM_PCAP_WIFI_RB_SIZE, RINGBUF_TYPE_NOSPLIT);
+    if (s_wifi_rb == NULL)
+    {
+        return ESP_ERR_NO_MEM;
+    }
+
+    s_wifi_drop_count = 0U;
+    s_wifi_writer_run = true;
+    if (xTaskCreate(poom_pcap_wifi_writer_task_,
+                    "poom_pcap_wr",
+                    POOM_PCAP_WIFI_WRITER_STACK,
+                    (void *)s_wifi_rb,
+                    POOM_PCAP_WIFI_WRITER_PRIO,
+                    &s_wifi_writer_task) != pdPASS)
+    {
+        s_wifi_writer_run = false;
+        s_wifi_writer_task = NULL;
+        vRingbufferDelete(s_wifi_rb);
+        s_wifi_rb = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+/* Call after the promiscuous callback has been detached. */
+static void poom_pcap_wifi_writer_stop_(void)
+{
+    s_wifi_writer_run = false;
+
+    const TickType_t start = xTaskGetTickCount();
+    while ((s_wifi_writer_task != NULL) &&
+           ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(POOM_PCAP_WIFI_WRITER_STOP_MS)))
+    {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+
+    if (s_wifi_writer_task != NULL)
+    {
+        /* Never free the ring buffer under a task that still uses it. */
+        printf("[W] [poom_pcap] writer task did not exit in time\n");
+        return;
+    }
+
+    if (s_wifi_rb != NULL)
+    {
+        RingbufHandle_t rb = s_wifi_rb;
+        s_wifi_rb = NULL;
+        vRingbufferDelete(rb);
+    }
+    if (s_wifi_drop_count > 0U)
+    {
+        printf("[W] [poom_pcap] dropped %lu Wi-Fi frames (writer busy)\n",
+               (unsigned long)s_wifi_drop_count);
+    }
 }
 
 // =========================
@@ -1755,6 +1885,18 @@ static esp_err_t poom_pcap_manager_sniffer_start_wifi_capture_(uint8_t channel,
         return ret;
     }
 
+    ret = poom_pcap_wifi_writer_start_();
+    if (ret != ESP_OK)
+    {
+        if (capture_mode == POOM_PCAP_WIFI_CAPTURE_HANDSHAKE)
+        {
+            poom_pcap_handshake_free_();
+        }
+        (void)poom_pcap_manager_close();
+        (void)poom_pcap_manager_deinit();
+        return ret;
+    }
+
     s_mode = POOM_PCAP_SNIFFER_MODE_WIFI;
     s_wifi_capture = capture_mode;
 
@@ -1770,6 +1912,8 @@ static esp_err_t poom_pcap_manager_sniffer_start_wifi_capture_(uint8_t channel,
     if (ret != ESP_OK)
     {
         s_mode = POOM_PCAP_SNIFFER_MODE_NONE;
+        (void)poom_pcap_manager_wifi_stop_monitor_mode();
+        poom_pcap_wifi_writer_stop_();
         if (s_wifi_capture == POOM_PCAP_WIFI_CAPTURE_HANDSHAKE)
         {
             poom_pcap_handshake_free_();
@@ -2022,6 +2166,7 @@ esp_err_t poom_pcap_manager_sniffer_stop(void)
     if (s_mode == POOM_PCAP_SNIFFER_MODE_WIFI)
     {
         (void)poom_pcap_manager_wifi_stop_monitor_mode();
+        poom_pcap_wifi_writer_stop_();
         if (s_wifi_capture == POOM_PCAP_WIFI_CAPTURE_HANDSHAKE)
         {
             poom_pcap_handshake_finalize_();
@@ -2054,14 +2199,22 @@ esp_err_t poom_pcap_manager_sniffer_stop(void)
         (void)esp_ieee802154_set_promiscuous(false);
         (void)esp_ieee802154_disable();
 
-        if (s_zb_task != NULL)
+        /* Cooperative stop: the task sees s_zb_running == false within its
+         * 100 ms receive timeout and deletes itself (it may be mid-write). */
         {
-            TaskHandle_t task = s_zb_task;
-            s_zb_task = NULL;
-            vTaskDelete(task);
+            const TickType_t start = xTaskGetTickCount();
+            while ((s_zb_task != NULL) &&
+                   ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(1500)))
+            {
+                vTaskDelay(pdMS_TO_TICKS(10));
+            }
         }
 
-        if (s_zb_q != NULL)
+        if (s_zb_task != NULL)
+        {
+            printf("[W] [poom_pcap] zigbee task did not exit in time\n");
+        }
+        else if (s_zb_q != NULL)
         {
             vQueueDelete(s_zb_q);
             s_zb_q = NULL;

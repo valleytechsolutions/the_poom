@@ -95,15 +95,15 @@
 #endif
 
 #ifndef BUTTON_LONG_PRESS_START
-#define BUTTON_LONG_PRESS_START (6U)
+#define BUTTON_LONG_PRESS_START (7U) /* iot_button enum value */
 #endif
 
 #ifndef BUTTON_LONG_PRESS_HOLD
-#define BUTTON_LONG_PRESS_HOLD (7U)
+#define BUTTON_LONG_PRESS_HOLD (8U)
 #endif
 
 #ifndef BUTTON_LONG_PRESS_UP
-#define BUTTON_LONG_PRESS_UP (8U)
+#define BUTTON_LONG_PRESS_UP (9U)
 #endif
 
 typedef enum
@@ -794,16 +794,17 @@ static void menu_ir_univ_handover_exit_to_sd_browser_(void)
 static void menu_ir_univ_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
 {
     menu_ir_univ_button_msg_t button_msg;
+    QueueHandle_t queue = s_menu_ir_univ_button_queue;
 
     (void)user_ctx;
 
-    if((msg == NULL) || (msg->len < sizeof(button_event_msg_t)) || (s_menu_ir_univ_button_queue == NULL))
+    if((msg == NULL) || (msg->len < sizeof(button_event_msg_t)) || (queue == NULL))
     {
         return;
     }
 
     (void)memcpy(&button_msg, msg->data, sizeof(button_msg));
-    (void)xQueueSend(s_menu_ir_univ_button_queue, &button_msg, 0);
+    (void)xQueueSend(queue, &button_msg, 0);
 }
 
 #if !defined(PIN_NUM_IR_TX) || !defined(PIN_NUM_IR_RX)
@@ -1143,7 +1144,7 @@ static esp_err_t menu_ir_univ_sd_send_(ir_tx_handle_t* tx, const ir_file_command
     {
         return s_menu_ir_univ_sd_full_nec_ext
             ? ir_file_send(tx, cmd, NULL, true)
-            : ir_tx_send(tx, cmd->protocol, cmd->address, cmd->command);
+            : ir_tx_send_press(tx, cmd->protocol, cmd->address, cmd->command, false);
     }
     FILE* file = fopen(s_menu_ir_univ_sd_selected_path, "r");
     if(!file) return ESP_ERR_NOT_FOUND;
@@ -1542,7 +1543,7 @@ static menu_ir_univ_send_result_t menu_ir_univ_send_for_button_(ir_tx_handle_t* 
 
     esp_err_t send_err = raw != NULL
         ? ir_tx_send_raw(transmitter, raw, ir_raw_signal_size(raw))
-        : ir_tx_send(transmitter, (ir_protocol_t)code.protocol, code.address, code.command);
+        : ir_tx_send_press(transmitter, (ir_protocol_t)code.protocol, code.address, code.command, false);
     free(raw);
     return (send_err == ESP_OK)
         ? MENU_IR_UNIV_SEND_OK

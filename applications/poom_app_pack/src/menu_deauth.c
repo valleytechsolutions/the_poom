@@ -82,6 +82,17 @@ static menu_deauth_view_t s_view = MENU_DEAUTH_VIEW_IDLE;
 static bool s_active = false;
 static bool s_exit_requested = false;
 static bool s_scan_requested = false;
+/* Heavy attack control (poom_wifi_attacks_stop_all/handle do Wi-Fi init/deinit
+ * and can block ~2 s) must run in the UI task, not the sbus callback. */
+typedef enum
+{
+    MENU_DEAUTH_PENDING_NONE = 0,
+    MENU_DEAUTH_PENDING_STOP_TO_WIFI,   /* B on attack screens */
+    MENU_DEAUTH_PENDING_STOP_TO_LIST,   /* A stops a running non-captive attack */
+    MENU_DEAUTH_PENDING_START,          /* A starts the selected attack */
+} menu_deauth_pending_t;
+static volatile menu_deauth_pending_t s_pending_action = MENU_DEAUTH_PENDING_NONE;
+static volatile int s_pending_attack_index = -1;
 static bool s_ui_dirty = true;
 static bool s_buttons_subscribed = false;
 static TaskHandle_t s_ui_task = NULL;
@@ -859,10 +870,8 @@ static void menu_deauth_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
         if (s_view == MENU_DEAUTH_VIEW_ATTACK_LIST || s_view == MENU_DEAUTH_VIEW_ATTACK_RUNNING)
         {
-            poom_wifi_attacks_stop_all();
-            s_running_attack_type = -1;
-            s_view = (s_wifi_count > 0) ? MENU_DEAUTH_VIEW_WIFI_LIST : MENU_DEAUTH_VIEW_IDLE;
-            menu_deauth_reset_text_scroll_();
+            /* The task performs the (blocking) stop + view change. */
+            s_pending_action = MENU_DEAUTH_PENDING_STOP_TO_WIFI;
             s_ui_dirty = true;
             return;
         }
@@ -978,16 +987,17 @@ static void menu_deauth_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 }
                 else
                 {
-                    poom_wifi_attacks_stop_all();
-                    s_running_attack_type = -1;
-                    s_view = MENU_DEAUTH_VIEW_ATTACK_LIST;
-                    menu_deauth_reset_text_scroll_();
+                    /* Blocking stop runs in the task. */
+                    s_pending_action = MENU_DEAUTH_PENDING_STOP_TO_LIST;
                     s_ui_dirty = true;
                 }
             }
             else
             {
-                menu_deauth_start_attack_(s_attack_selected);
+                /* Blocking start (Wi-Fi init) runs in the task. */
+                s_pending_attack_index = s_attack_selected;
+                s_pending_action = MENU_DEAUTH_PENDING_START;
+                s_ui_dirty = true;
             }
         }
 
@@ -1041,6 +1051,36 @@ static void menu_deauth_ui_task_(void *arg)
                 s_view = MENU_DEAUTH_VIEW_IDLE;
             }
 
+            s_ui_dirty = true;
+        }
+
+        if (s_pending_action != MENU_DEAUTH_PENDING_NONE)
+        {
+            menu_deauth_pending_t action = s_pending_action;
+            int attack_index = s_pending_attack_index;
+            s_pending_action = MENU_DEAUTH_PENDING_NONE;
+            s_pending_attack_index = -1;
+
+            switch (action)
+            {
+                case MENU_DEAUTH_PENDING_STOP_TO_WIFI:
+                    poom_wifi_attacks_stop_all();
+                    s_running_attack_type = -1;
+                    s_view = (s_wifi_count > 0) ? MENU_DEAUTH_VIEW_WIFI_LIST : MENU_DEAUTH_VIEW_IDLE;
+                    menu_deauth_reset_text_scroll_();
+                    break;
+                case MENU_DEAUTH_PENDING_STOP_TO_LIST:
+                    poom_wifi_attacks_stop_all();
+                    s_running_attack_type = -1;
+                    s_view = MENU_DEAUTH_VIEW_ATTACK_LIST;
+                    menu_deauth_reset_text_scroll_();
+                    break;
+                case MENU_DEAUTH_PENDING_START:
+                    menu_deauth_start_attack_(attack_index);
+                    break;
+                default:
+                    break;
+            }
             s_ui_dirty = true;
         }
 
@@ -1132,6 +1172,8 @@ void app_deauth(void)
     s_active = true;
     s_exit_requested = false;
     s_scan_requested = false;
+    s_pending_action = MENU_DEAUTH_PENDING_NONE;
+    s_pending_attack_index = -1;
     s_ui_dirty = true;
     menu_deauth_reset_text_scroll_();
 
@@ -1143,6 +1185,14 @@ void app_deauth(void)
 
     if (s_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_deauth_ui_task_, "menu_deauth_ui", MENU_DEAUTH_STACK, NULL, MENU_DEAUTH_PRIO, &s_ui_task);
+        if (xTaskCreate(menu_deauth_ui_task_, "menu_deauth_ui", MENU_DEAUTH_STACK, NULL, MENU_DEAUTH_PRIO, &s_ui_task) != pdPASS)
+        {
+            s_ui_task = NULL;
+            s_active = false;
+            (void)poom_sbus_unsubscribe_cb("input/button", menu_deauth_button_cb_, "menu_deauth");
+            s_buttons_subscribed = false;
+            const uint8_t token = 1;
+            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+        }
     }
 }

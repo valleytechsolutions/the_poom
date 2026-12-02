@@ -53,10 +53,20 @@
 #endif
 
 typedef struct {
-    uint8_t adv_cmp[4];
     const char *name;
     const char *vendor;
 } poom_ble_tracker_signature_t;
+
+/* AD types / identifiers used to recognise trackers. */
+#define POOM_BLE_TRACKER_AD_UUID16_INCOMPLETE (0x02U)
+#define POOM_BLE_TRACKER_AD_UUID16_COMPLETE (0x03U)
+#define POOM_BLE_TRACKER_AD_SERVICE_DATA16 (0x16U)
+#define POOM_BLE_TRACKER_AD_MANUFACTURER (0xFFU)
+#define POOM_BLE_TRACKER_APPLE_COMPANY_ID (0x004CU)
+#define POOM_BLE_TRACKER_APPLE_FINDMY_TYPE (0x12U)
+#define POOM_BLE_TRACKER_APPLE_FINDMY_LEN (0x19U)
+#define POOM_BLE_TRACKER_TILE_UUID_A (0xFEEDU)
+#define POOM_BLE_TRACKER_TILE_UUID_B (0xFEECU)
 
 typedef struct {
     bool in_use;
@@ -75,10 +85,16 @@ static bool s_scanner_active = false;
 
 static poom_ble_tracker_rssi_filter_t s_rssi_filters[POOM_BLE_TRACKER_RSSI_CACHE_SLOTS];
 
+enum {
+    POOM_BLE_TRACKER_SIG_AIRTAG = 0,
+    POOM_BLE_TRACKER_SIG_UATAG,
+    POOM_BLE_TRACKER_SIG_TILE,
+};
+
 static const poom_ble_tracker_signature_t s_tracker_signatures[] = {
-    {.adv_cmp = {0x1E, 0xFF, 0x4C, 0x00}, .name = "AirTag", .vendor = "Apple"},
-    {.adv_cmp = {0x4C, 0x00, 0x12, 0x19}, .name = "UATag", .vendor = "Apple"},
-    {.adv_cmp = {0x02, 0x01, 0x06, 0x0D}, .name = "Tile", .vendor = "Tile"},
+    [POOM_BLE_TRACKER_SIG_AIRTAG] = {.name = "AirTag", .vendor = "Apple"},
+    [POOM_BLE_TRACKER_SIG_UATAG] = {.name = "UATag", .vendor = "Apple"},
+    [POOM_BLE_TRACKER_SIG_TILE] = {.name = "Tile", .vendor = "Tile"},
 };
 
 /**
@@ -179,28 +195,71 @@ static float poom_ble_tracker_estimate_distance_m_(float rssi_dbm) {
 
 /**
  * @brief Match advertisement data against known tracker signatures.
- * @param[in/out] adv_data Pointer to advertisement payload.
- * @param[in/out] adv_len Advertisement payload length.
- * @param[in/out] out_signature Pointer to matched signature output.
- * @return esp_err_t
+ *
+ * Walks the AD structures (length, type, data) instead of comparing fixed
+ * leading bytes:
+ * - Apple Find My: manufacturer data, company 0x004C, type 0x12, length
+ *   0x19. "AirTag" when it is the first AD structure (AirTag layout),
+ *   "UATag" when it follows other structures (other Find My accessories).
+ * - Tile: 16-bit service UUID 0xFEED/0xFEEC in a (in)complete 16-bit UUID
+ *   list or in 16-bit service data.
+ *
+ * @param[in] adv_data Advertisement (+ scan response) payload.
+ * @param[in] adv_len Payload length.
+ * @param[out] out_signature Matched signature.
+ * @return true when a tracker signature matched.
  */
 static bool poom_ble_tracker_match_signature_(const uint8_t *adv_data,
                                               size_t adv_len,
                                               const poom_ble_tracker_signature_t **out_signature) {
-    size_t i;
+    size_t offset = 0U;
 
-    if ((adv_data == NULL) || (out_signature == NULL) || (adv_len < 4U)) {
+    if ((adv_data == NULL) || (out_signature == NULL)) {
         return false;
     }
 
-    for (i = 0U; i < (sizeof(s_tracker_signatures) / sizeof(s_tracker_signatures[0])); i++) {
-        if ((adv_data[0] == s_tracker_signatures[i].adv_cmp[0]) &&
-            (adv_data[1] == s_tracker_signatures[i].adv_cmp[1]) &&
-            (adv_data[2] == s_tracker_signatures[i].adv_cmp[2]) &&
-            (adv_data[3] == s_tracker_signatures[i].adv_cmp[3])) {
-            *out_signature = &s_tracker_signatures[i];
-            return true;
+    while ((offset + 1U) < adv_len) {
+        const size_t field_len = adv_data[offset];
+        if (field_len == 0U) {
+            break; /* early termination / padding */
         }
+
+        const size_t end = offset + 1U + field_len;
+        if (end > adv_len) {
+            break; /* malformed: field runs past the payload */
+        }
+
+        const uint8_t type = adv_data[offset + 1U];
+        const uint8_t *data = &adv_data[offset + 2U];
+        const size_t data_len = field_len - 1U;
+
+        if ((type == POOM_BLE_TRACKER_AD_MANUFACTURER) && (data_len >= 4U)) {
+            const uint16_t company = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+            if ((company == POOM_BLE_TRACKER_APPLE_COMPANY_ID) &&
+                (data[2] == POOM_BLE_TRACKER_APPLE_FINDMY_TYPE) &&
+                (data[3] == POOM_BLE_TRACKER_APPLE_FINDMY_LEN)) {
+                *out_signature = (offset == 0U) ? &s_tracker_signatures[POOM_BLE_TRACKER_SIG_AIRTAG]
+                                                : &s_tracker_signatures[POOM_BLE_TRACKER_SIG_UATAG];
+                return true;
+            }
+        } else if ((type == POOM_BLE_TRACKER_AD_UUID16_INCOMPLETE) ||
+                   (type == POOM_BLE_TRACKER_AD_UUID16_COMPLETE)) {
+            for (size_t i = 0U; (i + 1U) < data_len; i += 2U) {
+                const uint16_t uuid = (uint16_t)data[i] | ((uint16_t)data[i + 1U] << 8);
+                if ((uuid == POOM_BLE_TRACKER_TILE_UUID_A) || (uuid == POOM_BLE_TRACKER_TILE_UUID_B)) {
+                    *out_signature = &s_tracker_signatures[POOM_BLE_TRACKER_SIG_TILE];
+                    return true;
+                }
+            }
+        } else if ((type == POOM_BLE_TRACKER_AD_SERVICE_DATA16) && (data_len >= 2U)) {
+            const uint16_t uuid = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+            if ((uuid == POOM_BLE_TRACKER_TILE_UUID_A) || (uuid == POOM_BLE_TRACKER_TILE_UUID_B)) {
+                *out_signature = &s_tracker_signatures[POOM_BLE_TRACKER_SIG_TILE];
+                return true;
+            }
+        }
+
+        offset = end;
     }
 
     return false;
@@ -222,8 +281,14 @@ static void poom_ble_tracker_parse_adv_record_(const esp_ble_gap_cb_param_t *sca
         return;
     }
 
+    size_t total_len = (size_t)scan_result->scan_rst.adv_data_len +
+                       (size_t)scan_result->scan_rst.scan_rsp_len;
+    if (total_len > sizeof(scan_result->scan_rst.ble_adv)) {
+        total_len = sizeof(scan_result->scan_rst.ble_adv);
+    }
+
     if (!poom_ble_tracker_match_signature_(scan_result->scan_rst.ble_adv,
-                                           (size_t)scan_result->scan_rst.adv_data_len,
+                                           total_len,
                                            &signature)) {
         return;
     }
@@ -291,8 +356,9 @@ static void poom_ble_tracker_handle_gap_event_(esp_gap_ble_cb_event_t event_type
 
         poom_ble_tracker_parse_adv_record_(param, &tracker_record);
 
-        if (tracker_record.is_tracker && (s_scan_callback != NULL)) {
-            s_scan_callback(tracker_record);
+        const poom_ble_tracker_scan_cb_t cb = s_scan_callback;
+        if (tracker_record.is_tracker && (cb != NULL)) {
+            cb(tracker_record);
         }
     }
 }
@@ -347,12 +413,13 @@ void poom_ble_tracker_register_scan_callback(poom_ble_tracker_scan_cb_t cb) {
  * @brief Start BLE tracker scanning pipeline.
  * @return esp_err_t
  */
-void poom_ble_tracker_start(void) {
+esp_err_t poom_ble_tracker_start(void) {
     poom_ble_gatt_client_scan_params_t scan_params;
     poom_ble_gatt_client_event_cb_t event_cb;
+    esp_err_t err;
 
     if (s_scanner_active) {
-        return;
+        return ESP_OK;
     }
 
     poom_ble_tracker_rssi_filter_reset_();
@@ -368,7 +435,11 @@ void poom_ble_tracker_start(void) {
     event_cb.handler_gap_cb = poom_ble_tracker_handle_gap_event_;
     poom_ble_gatt_client_set_callbacks(event_cb);
 
-    poom_ble_gatt_client_start();
+    err = poom_ble_gatt_client_start();
+    if (err != ESP_OK) {
+        POOM_BLE_TRACKER_PRINTF_E("BLE client start failed: %s", esp_err_to_name(err));
+        return err;
+    }
 
     s_scanner_active = true;
     s_scan_elapsed_seconds = 0;
@@ -384,12 +455,13 @@ void poom_ble_tracker_start(void) {
             s_scanner_active = false;
             poom_ble_gatt_client_stop();
             POOM_BLE_TRACKER_PRINTF_E("Failed to create scanner timer task");
-            return;
+            return ESP_FAIL;
         }
     }
 #endif /* POOM_BLE_TRACKER_SCAN_DURATION_SECONDS > 0 */
 
     POOM_BLE_TRACKER_PRINTF_I("Scanner started");
+    return ESP_OK;
 }
 
 /**

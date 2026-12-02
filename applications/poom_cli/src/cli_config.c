@@ -188,8 +188,13 @@ static int cmd_cfg_wifi_get(int argc, char** argv)
         printf("SSID not found.\n");
         return 0;
     }
+    if(err != ESP_OK)
+    {
+        printf("SSID read failed: %s\n", esp_err_to_name(err));
+        return 1;
+    }
 
-    printf("SSID: %s\n", ssid);
+    printf("SSID: %.*s\n", (int)sizeof(ssid), ssid);
     return 0;
 }
 
