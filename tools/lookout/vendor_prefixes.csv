@@ -1,0 +1,211 @@
+# LOOKOUT vendor address prefixes (24-bit OUI), sorted by prefix.
+# Source: valleytechsolutions/Dragon-Detector firmware/include/vendor_prefixes.h
+#   at commit b80165509e2d4b89e09aa2738bf224e118e80819 (MIT License, Copyright (c) 2026
+#   Valleytech Custom Solutions). Registry facts checked 2026-10-13 against Wireshark's
+#   IEEE-derived registry. Quartermaster 1.2.1 (MIT, commit 531be55) has the same table.
+# category and confidence map Dragon Detector's Family and Confidence (Meta -> GLASSES,
+#   Low -> weak, Medium -> medium). evidence is Dragon Detector's text, which LOOKOUT shows
+#   on the device detail screen; six long texts are shortened to fit its two lines.
+# Regenerate the C table with: python3 tools/lookout/gen_vendor_table.py
+prefix,category,confidence,evidence
+00:03:7F,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+00:04:7D,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+00:12:1C,DRONE,weak,Parrot / Parrot Sa; product unverified
+00:18:85,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+00:1A:7D,SKIMMER,weak,"cyber-blue shared OUI; research address match, product unknown"
+00:1D:96,AXON,medium,WatchGuard / WatchGuard Video; product unverified
+00:1F:92,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+00:23:BD,AXON,medium,"DigitalAlly / Digital Ally, Inc.; product unverified"
+00:25:DF,AXON,medium,"Axon Enterprise, Inc. OUI; product/activity unverified"
+00:26:7E,DRONE,weak,Parrot / Parrot Sa; product unverified
+00:40:8C,CAMERA,medium,Axis Communications AB OUI; product/activity unverified
+00:A0:D8,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+00:B4:63,RING,medium,Ring LLC OUI; product/activity unverified
+00:BC:99,CAMERA,medium,Hikvision OUI; product/activity unverified
+00:BF:15,ALPR,medium,Genetec Inc. OUI; product/activity unverified
+00:E0:4C,CAMERA,weak,"Realtek shared OUI; research address match, product unknown"
+00:F4:8D,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+04:03:12,CAMERA,medium,Hikvision OUI; product/activity unverified
+04:A8:5A,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+04:EE:CD,CAMERA,medium,Hikvision OUI; product/activity unverified
+08:3A:88,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+08:3B:C1,CAMERA,medium,Hikvision OUI; product/activity unverified
+08:54:11,CAMERA,medium,Hikvision OUI; product/activity unverified
+08:A1:89,CAMERA,medium,Hikvision OUI; product/activity unverified
+08:CC:81,CAMERA,medium,Hikvision OUI; product/activity unverified
+0C:75:D2,CAMERA,medium,Hikvision OUI; product/activity unverified
+0C:9A:E6,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+0C:BF:15,ALPR,medium,Genetec Inc. OUI; product/activity unverified
+10:12:FB,CAMERA,medium,Hikvision OUI; product/activity unverified
+10:74:6F,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+14:5A:FC,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+14:B5:CD,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+18:68:CB,CAMERA,medium,Hikvision OUI; product/activity unverified
+18:7F:88,RING,medium,Ring LLC OUI; product/activity unverified
+18:80:25,CAMERA,medium,Hikvision OUI; product/activity unverified
+20:13:00,SKIMMER,weak,"Shared radio OUI; research match, product unverified"
+24:0F:9B,CAMERA,medium,Hikvision OUI; product/activity unverified
+24:28:FD,CAMERA,medium,Hikvision OUI; product/activity unverified
+24:2B:D6,RING,medium,Ring LLC OUI; product/activity unverified
+24:32:AE,CAMERA,medium,Hikvision OUI; product/activity unverified
+24:48:45,CAMERA,medium,Hikvision OUI; product/activity unverified
+24:B1:05,CAMERA,medium,Prama Hikvision India OUI; product/activity unverified
+24:B2:B9,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+28:24:FF,AXON,weak,"Shared radio OUI; research match, product unverified"
+28:57:BE,CAMERA,medium,Hikvision OUI; product/activity unverified
+2C:A5:9C,CAMERA,medium,Hikvision OUI; product/activity unverified
+2C:AA:8E,CAMERA,medium,Wyze Labs Inc OUI; product/activity unverified
+34:09:62,CAMERA,medium,Hikvision OUI; product/activity unverified
+34:3E:A4,RING,medium,Ring LLC OUI; product/activity unverified
+34:91:F0,DRONE,weak,DJI-BW / Dji Baiwang Technology Co Ltd; product unverified
+34:D2:62,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+34:D2:70,CAMERA,weak,"Amazon Technologies shared OUI; research match, product unknown"
+38:1D:14,DRONE,medium,Skydio / Skydio Inc.; product unverified
+38:47:12,GLASSES,weak,Luxottica Tristar Optical OUI; product/activity unverified
+3C:1B:F8,CAMERA,medium,Hikvision OUI; product/activity unverified
+3C:91:80,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+3C:A0:70,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+40:AC:BF,CAMERA,medium,Hikvision OUI; product/activity unverified
+40:B5:70,CAMERA,medium,Hikvision OUI; product/activity unverified
+44:19:B6,CAMERA,medium,Hikvision OUI; product/activity unverified
+44:47:CC,CAMERA,medium,Hikvision OUI; product/activity unverified
+44:A6:42,CAMERA,medium,Hikvision OUI; product/activity unverified
+48:1C:B9,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+48:62:64,CAMERA,medium,Arlo Technology OUI; product/activity unverified
+48:78:5B,CAMERA,medium,Hikvision OUI; product/activity unverified
+4C:1F:86,CAMERA,medium,Hikvision OUI; product/activity unverified
+4C:43:F6,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+4C:62:DF,CAMERA,medium,Hikvision OUI; product/activity unverified
+4C:69:05,CAMERA,weak,"Shared radio OUI; research match, product unverified"
+4C:BD:8F,CAMERA,medium,Hikvision OUI; product/activity unverified
+4C:CC:34,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+4C:F5:DC,CAMERA,medium,Hikvision OUI; product/activity unverified
+50:E4:67,RING,medium,Ring LLC OUI; product/activity unverified
+50:E5:38,CAMERA,medium,Hikvision OUI; product/activity unverified
+54:8C:81,CAMERA,medium,Hikvision OUI; product/activity unverified
+54:C4:15,CAMERA,medium,Hikvision OUI; product/activity unverified
+54:E0:19,RING,medium,Ring LLC OUI; product/activity unverified
+58:00:E3,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+58:03:FB,CAMERA,medium,Hikvision OUI; product/activity unverified
+58:50:ED,CAMERA,medium,Hikvision OUI; product/activity unverified
+58:8E:81,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+58:B8:58,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+5C:34:5B,CAMERA,medium,Hikvision OUI; product/activity unverified
+5C:47:5E,RING,medium,Ring LLC OUI; product/activity unverified
+5C:93:A2,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+60:60:1F,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+64:6E:69,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+64:9A:63,RING,medium,Ring LLC OUI; product/activity unverified
+64:DB:8B,CAMERA,medium,Hikvision OUI; product/activity unverified
+68:37:E9,RING,weak,"Amazon Technologies shared OUI; research match, product unknown"
+68:6D:BC,CAMERA,medium,Hikvision OUI; product/activity unverified
+70:08:94,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+70:1A:D5,CAMERA,medium,Avigilon Alta OUI; product/activity unverified
+70:AD:43,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+70:C9:4E,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+74:13:48,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+74:3F:C2,CAMERA,medium,Hikvision OUI; product/activity unverified
+74:4C:A1,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+74:AB:93,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+7C:78:B2,CAMERA,medium,Wyze Labs Inc OUI; product/activity unverified
+80:30:49,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+80:48:2C,CAMERA,medium,Wyze Labs Inc OUI; product/activity unverified
+80:48:9F,CAMERA,medium,Hikvision OUI; product/activity unverified
+80:7C:62,CAMERA,medium,Hikvision OUI; product/activity unverified
+80:AA:1C,GLASSES,weak,Luxottica Tristar Optical OUI; product/activity unverified
+80:BE:AF,CAMERA,medium,Hikvision OUI; product/activity unverified
+80:F5:AE,CAMERA,medium,Hikvision OUI; product/activity unverified
+84:94:59,CAMERA,medium,Hikvision OUI; product/activity unverified
+84:9A:40,CAMERA,medium,Hikvision OUI; product/activity unverified
+88:29:85,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+88:DE:39,CAMERA,medium,Hikvision OUI; product/activity unverified
+8C:22:D2,CAMERA,medium,Hikvision OUI; product/activity unverified
+8C:58:23,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+8C:E7:48,CAMERA,medium,Hikvision OUI; product/activity unverified
+90:03:B7,DRONE,weak,Parrot / Parrot Sa; product unverified
+90:35:EA,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+90:3A:E6,DRONE,weak,Parrot / Parrot Sa; product unverified
+90:48:6C,RING,medium,Ring LLC OUI; product/activity unverified
+94:08:53,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+94:E1:AC,CAMERA,medium,Hikvision OUI; product/activity unverified
+98:59:49,GLASSES,weak,Luxottica Group S.P.A. OUI; product/activity unverified
+98:8B:0A,CAMERA,medium,Hikvision OUI; product/activity unverified
+98:9D:E5,CAMERA,medium,Hikvision OUI; product/activity unverified
+98:D3:31,SKIMMER,weak,Skim-HC05 / Shenzhen Bolutek Technology; product unverified
+98:DF:82,CAMERA,medium,Hikvision OUI; product/activity unverified
+98:F1:12,CAMERA,medium,Hikvision OUI; product/activity unverified
+9C:2F:9D,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+9C:5A:8A,DRONE,weak,DJI-BW / Dji Baiwang Technology Co Ltd; product unverified
+9C:76:13,RING,medium,Ring LLC OUI; product/activity unverified
+9C:86:2B,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+A0:14:3D,DRONE,weak,Parrot / Parrot Sa; product unverified
+A0:FF:0C,CAMERA,medium,Hikvision OUI; product/activity unverified
+A4:11:62,CAMERA,medium,Arlo Technology OUI; product/activity unverified
+A4:14:37,CAMERA,medium,Hikvision OUI; product/activity unverified
+A4:29:02,CAMERA,medium,Hikvision OUI; product/activity unverified
+A4:4B:D9,CAMERA,medium,Hikvision OUI; product/activity unverified
+A4:A4:59,CAMERA,medium,Hikvision OUI; product/activity unverified
+A4:C1:38,CAMERA,weak,"Telink shared OUI; research address match, product unknown"
+A4:D5:C2,CAMERA,medium,Hikvision OUI; product/activity unverified
+AC:9F:C3,RING,medium,Ring LLC OUI; product/activity unverified
+AC:B9:2F,CAMERA,medium,Hikvision OUI; product/activity unverified
+AC:CB:51,CAMERA,medium,Hikvision OUI; product/activity unverified
+AC:CC:8E,CAMERA,medium,Axis Communications AB OUI; product/activity unverified
+B0:FF:0D,CAMERA,medium,Hikvision OUI; product/activity unverified
+B4:1E:52,FLOCK,medium,Flock Safety OUI; product/activity unverified
+B4:A3:82,CAMERA,medium,Hikvision OUI; product/activity unverified
+B8:1E:A4,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+B8:35:32,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+B8:A4:4F,CAMERA,medium,Axis Communications AB OUI; product/activity unverified
+B8:D7:AF,CAMERA,weak,"Murata shared OUI; research address match, product unknown"
+B8:E2:8C,ALPR,weak,Motorola Solutions OUI; product/activity unverified
+BC:29:78,CAMERA,medium,Prama Hikvision India OUI; product/activity unverified
+BC:5E:33,CAMERA,medium,Hikvision OUI; product/activity unverified
+BC:9B:5E,CAMERA,medium,Hikvision OUI; product/activity unverified
+BC:AD:28,CAMERA,medium,Hikvision OUI; product/activity unverified
+BC:BA:C2,CAMERA,medium,Hikvision OUI; product/activity unverified
+BC:DD:C2,CAMERA,weak,"Espressif shared OUI; research address match, product unknown"
+C0:35:32,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+C0:51:7E,CAMERA,medium,Hikvision OUI; product/activity unverified
+C0:56:E3,CAMERA,medium,Hikvision OUI; product/activity unverified
+C0:6D:ED,CAMERA,medium,Hikvision OUI; product/activity unverified
+C4:2F:90,CAMERA,medium,Hikvision OUI; product/activity unverified
+C4:DB:AD,RING,medium,Ring LLC OUI; product/activity unverified
+C8:19:D8,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+C8:A1:62,DRONE,weak,DJI-BW / Dji Baiwang Technology Co Ltd; product unverified
+C8:A7:02,CAMERA,medium,Hikvision OUI; product/activity unverified
+CC:13:F3,CAMERA,medium,Hikvision OUI; product/activity unverified
+CC:3B:FB,RING,medium,Ring LLC OUI; product/activity unverified
+D0:39:57,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+D0:3F:27,CAMERA,medium,Wyze Labs Inc OUI; product/activity unverified
+D4:11:D6,RAVEN,medium,"ShotSpotter / ShotSpotter, Inc.; product unverified"
+D4:2D:C5,CAMERA,medium,"i-PRO / i-PRO Co., Ltd.; product unverified"
+D4:E8:53,CAMERA,medium,Hikvision OUI; product/activity unverified
+D8:F3:BC,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+DC:07:F8,CAMERA,medium,Hikvision OUI; product/activity unverified
+DC:D2:6A,CAMERA,medium,Hikvision OUI; product/activity unverified
+E0:0A:F6,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+E0:4F:43,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+E0:A7:00,CAMERA,medium,Verkada Inc OUI; product/activity unverified
+E0:BA:AD,CAMERA,medium,Hikvision OUI; product/activity unverified
+E0:CA:3C,CAMERA,medium,Hikvision OUI; product/activity unverified
+E0:DF:13,CAMERA,medium,Hikvision OUI; product/activity unverified
+E4:05:40,AXON,weak,"Shared radio OUI; research match, product unverified"
+E4:7A:2C,DRONE,medium,"DJI / Sz Dji Technology Co.,Ltd; product unverified"
+E4:AA:EA,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+E4:D5:8B,CAMERA,medium,Hikvision OUI; product/activity unverified
+E8:27:25,CAMERA,medium,Axis Communications AB OUI; product/activity unverified
+E8:A0:ED,CAMERA,medium,Hikvision OUI; product/activity unverified
+E8:D0:FC,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+EC:1B:BD,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+EC:72:F7,DRONE,weak,DJI-BW / Dji Baiwang Technology Co Ltd; product unverified
+EC:A9:71,CAMERA,medium,Hikvision OUI; product/activity unverified
+EC:C8:9C,CAMERA,medium,Hikvision OUI; product/activity unverified
+F0:27:2D,CAMERA,weak,"Amazon Technologies shared OUI; research match, product unknown"
+F0:74:C1,CAMERA,medium,Blink by Amazon OUI; product/activity unverified
+F0:C8:8B,CAMERA,medium,Wyze Labs Inc OUI; product/activity unverified
+F4:6A:DD,FLOCK,weak,"Shared radio OUI; research match, product unverified"
+F8:4D:FC,CAMERA,medium,Hikvision OUI; product/activity unverified
+FC:65:DE,RING,weak,"Amazon Technologies shared OUI; research match, product unknown"
+FC:9C:98,CAMERA,medium,Arlo Technology OUI; product/activity unverified
+FC:9F:FD,CAMERA,medium,Hikvision OUI; product/activity unverified

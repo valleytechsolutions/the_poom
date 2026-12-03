@@ -75,6 +75,7 @@
 #include "menu_wifi_csi.h"
 #include "menu_wifi_action.h"
 #include "menu_findmy_beep.h"
+#include "menu_lookout.h"
 #include "menu_wardrive_node.h"
 #include "menu_sd_browser.h"
 #include "menu_sniffer_rt.h"
@@ -489,6 +490,14 @@ static void action_findmy_beep_(void)
     detach_menu_();
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_findmy_beep_show();
+}
+
+/** Opens BEAST > THREAT DETECT (LOOKOUT recon, WATCH presets, fox hunt). */
+static void action_threat_detect_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_lookout_show();
 }
 
 /**
@@ -1262,6 +1271,7 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"SPAM BLE", action_ble_spam_},
     {"CAPTIVE PORTAL", action_captive_},
     {"TV OFF", action_tv_off_},
+    {"THREAT DETECT", action_threat_detect_},
     {"BLE DETECT", action_ble_detector_},
     {"FIND MY BEEP", action_findmy_beep_},
     {"WIFI DETECT", action_wifi_detector_},

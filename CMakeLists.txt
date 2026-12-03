@@ -143,6 +143,7 @@ set(MODULES
     poom_http_load_test
     poom_imu_stream
     poom_led_rainbow
+    poom_lookout
     poom_sd_browser
     poom_wifi_captive
     poom_wifi_deauth
@@ -233,6 +234,7 @@ set(POOM_APPLICATION_DIRS
     ${CMAKE_SOURCE_DIR}/applications/poom_http_load_test
     ${CMAKE_SOURCE_DIR}/applications/poom_imu_stream
     ${CMAKE_SOURCE_DIR}/applications/poom_led_rainbow
+    ${CMAKE_SOURCE_DIR}/applications/poom_lookout
     ${CMAKE_SOURCE_DIR}/applications/poom_sd_browser
     ${CMAKE_SOURCE_DIR}/applications/poom_wifi_captive
     ${CMAKE_SOURCE_DIR}/applications/poom_wifi_deauth

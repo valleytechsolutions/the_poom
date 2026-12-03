@@ -49,6 +49,7 @@
 extern void menu_wifi_action_stop(void) __attribute__((weak));
 extern bool menu_wifi_action_is_active(void) __attribute__((weak));
 extern void menu_findmy_beep_stop(void) __attribute__((weak));
+extern bool menu_lookout_stop(void) __attribute__((weak));
 extern void menu_ble_spam_stop(void) __attribute__((weak));
 extern bool menu_wifi_observer_stop(void) __attribute__((weak));
 extern bool menu_wifi_csi_stop(void) __attribute__((weak));
@@ -59,8 +60,9 @@ static bool cli_apps_stop_wifi_action_(void)
 {
     if(menu_wifi_action_stop != NULL) menu_wifi_action_stop();
     if(menu_findmy_beep_stop != NULL) menu_findmy_beep_stop();
-    if(menu_ble_spam_stop != NULL) menu_ble_spam_stop();
     bool released = true;
+    if(menu_lookout_stop != NULL && !menu_lookout_stop()) released = false;
+    if(menu_ble_spam_stop != NULL) menu_ble_spam_stop();
     if(menu_wifi_observer_stop != NULL && !menu_wifi_observer_stop()) released = false;
     if(menu_wifi_csi_stop != NULL && !menu_wifi_csi_stop()) released = false;
     if(menu_poom_wifi_arp_stop != NULL && !menu_poom_wifi_arp_stop()) released = false;

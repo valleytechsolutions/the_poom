@@ -75,6 +75,7 @@ set(POOM_APP_PACK_REQUIRES
 	    poom_imu_stream
 	    poom_lua
 	    poom_led_rainbow
+    poom_lookout
 	    poom_midi
 	    poom_arduboy_display
 	    poom_gfx
