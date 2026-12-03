@@ -23,11 +23,15 @@ void menu_lookout_show(void);
 bool menu_lookout_is_active(void);
 
 /**
- * @brief Asks THREAT DETECT to close and waits (bounded) until it has
- *        released the radios, LEDs and buzzer. Safe to call when inactive.
- *        Must not be called from the THREAT DETECT task itself.
+ * @brief Asks THREAT DETECT to close and waits (bounded, about 15 s) until it
+ *        has released the radios, LEDs and buzzer. Safe to call when
+ *        inactive. Must not be called from the THREAT DETECT task itself.
+ *
+ * @return true when THREAT DETECT is closed and its radio engine is fully
+ *         stopped; false when either is still running (the radios are not
+ *         free yet; calling again later finishes the stop).
  */
-void menu_lookout_stop(void);
+bool menu_lookout_stop(void);
 
 #ifdef __cplusplus
 }

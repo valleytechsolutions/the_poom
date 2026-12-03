@@ -3,27 +3,22 @@
 //
 // LOOKOUT passive signature classifier. C port of the MIT-licensed rules in
 // valleytechsolutions/Dragon-Detector @ b80165509e2d (detection.h, axon.h,
-// vendor_prefixes.h), identical in scope to Quartermaster 1.2.1 Recon (MIT,
-// @ 531be55). Original rules Copyright (c) 2026 Valleytech Custom Solutions
-// (Dragon Detector) and Valleytech Solutions (Quartermaster), MIT License;
-// see docs/LOOKOUT.md for the full notices and provenance.
+// vendor_prefixes.h). Quartermaster 1.2.1 Recon (MIT, @ 531be55) has the same
+// vendor table and rule families. Original rules Copyright (c) 2026 Valleytech
+// Custom Solutions (Dragon Detector) and Valleytech Solutions (Quartermaster),
+// MIT License. The Wi-Fi peer-name parser is adapted, through Dragon Detector,
+// from ESP32 Marauder (MIT, Copyright (c) 2020 Just Call Me Koko). See
+// docs/LOOKOUT.md for the full notices and provenance.
 //
-// Every parser is bounded: it never reads outside the supplied buffers and a
-// malformed field can only make a payload invalid, never supply identifiers.
+// Every parser is bounded: it never reads outside the supplied buffers. A
+// malformed field marks the payload invalid and supplies no identifiers;
+// identifiers from well-formed fields before it are kept, as in the reference.
 
 #include "poom_lookout_sig.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
-
-typedef struct
-{
-    uint8_t prefix[3];
-    uint8_t category;
-    uint8_t confidence;
-    uint8_t vendor;
-} lk_vendor_prefix_t;
 
 #include "lookout_vendor_table.inc"
 
@@ -232,13 +227,6 @@ static const lk_vendor_prefix_t *lk_vendor_lookup_(const uint8_t *mac)
     return NULL;
 }
 
-const char *lk_vendor_name(const uint8_t mac[6])
-{
-    if(mac == NULL || (mac[0] & 3U) != 0U) return NULL;
-    const lk_vendor_prefix_t *v = lk_vendor_lookup_(mac);
-    return v != NULL ? s_lk_vendor_names[v->vendor] : NULL;
-}
-
 lk_match_t lk_address_hint(const uint8_t mac[6], bool public_address, lk_match_t current)
 {
     if(mac == NULL || !public_address || (mac[0] & 1U) != 0U || current.confidence >= LK_CONF_MEDIUM)
@@ -250,15 +238,13 @@ lk_match_t lk_address_hint(const uint8_t mac[6], bool public_address, lk_match_t
         if(prefix == 0x826bf2U)
             return lk_m_(LK_CAT_FLOCK, LK_CONF_WEAK, "Local address research pattern; no vendor or camera identity");
         if(prefix == 0x02c0caU || prefix == 0x021337U)
-            return lk_m_(LK_CAT_HACKTOOL, LK_CONF_WEAK, "Local pentest address pattern; easily spoofed");
+            return lk_m_(LK_CAT_HACKTOOL, LK_CONF_WEAK, "Local pentest address pattern; easily changed or spoofed");
     }
     if((mac[0] & 2U) != 0U) return current;
     const lk_vendor_prefix_t *v = lk_vendor_lookup_(mac);
     if(v != NULL && v->confidence > current.confidence)
     {
-        return lk_m_(v->category, v->confidence,
-                     v->confidence >= LK_CONF_MEDIUM ? "Registered vendor OUI; product/activity unverified"
-                                                     : "Shared/research OUI; product unverified");
+        return lk_m_(v->category, v->confidence, s_lk_vendor_evidence[v->evidence]);
     }
     if(current.confidence != LK_CONF_NONE) return current;
     if(lk_flock_prefix_(mac))
@@ -339,21 +325,22 @@ static lk_match_t lk_named_(const char *name, bool ble)
  * message structure and reads the Basic ID; no OpenDroneID library code is
  * included (Dragon Detector links that Apache-2.0 decoder, LOOKOUT does not). */
 
-/* Validates one 25-byte message; captures the first Basic ID as text. */
-static bool lk_odid_message_(const uint8_t *msg, char *id, size_t id_cap, bool *have_id)
+/* Validates one 25-byte message. The first Basic ID is written to id
+ * (LK_ID_LEN bytes) while id is still empty. */
+static bool lk_odid_message_(const uint8_t *msg, char id[LK_ID_LEN])
 {
     const uint8_t kind = (uint8_t)(msg[0] >> 4);
     if(kind == 0U)
     {
         const uint8_t id_type = (uint8_t)(msg[1] >> 4);
-        if(id_type != 0U && !*have_id && id != NULL && id_cap > 1U)
+        if(id_type != 0U && id[0] == '\0')
         {
             if(id_type == 3U || id_type == 4U)
             {
-                /* UTM UUID / session ID are binary: show them in hex. */
+                /* UTM UUID / session ID are binary: all 20 bytes in hex. */
                 static const char hex[] = "0123456789ABCDEF";
                 size_t o = 0;
-                for(size_t k = 0; k < 20U && o + 2U < id_cap; ++k)
+                for(size_t k = 0; k < 20U; ++k)
                 {
                     id[o++] = hex[msg[2 + k] >> 4];
                     id[o++] = hex[msg[2 + k] & 15U];
@@ -363,10 +350,9 @@ static bool lk_odid_message_(const uint8_t *msg, char *id, size_t id_cap, bool *
             else
             {
                 size_t k = 0;
-                while(k < 20U && msg[2 + k] != 0U && k + 1U < id_cap) ++k;
-                lk_safe_text_(id, id_cap, msg + 2, k);
+                while(k < 20U && msg[2 + k] != 0U) ++k;
+                lk_safe_text_(id, LK_ID_LEN, msg + 2, k);
             }
-            *have_id = id[0] != '\0';
         }
         return true;
     }
@@ -379,11 +365,20 @@ static bool lk_odid_message_(const uint8_t *msg, char *id, size_t id_cap, bool *
     return kind <= 5U;
 }
 
-static bool lk_odid_decode_(const uint8_t *d, size_t n, char *id, size_t id_cap)
+/* Copies a decoded Basic ID into the result unless an earlier container of
+ * the same frame already supplied one. */
+static void lk_odid_keep_(char id[LK_ID_LEN], const char found[LK_ID_LEN])
 {
-    bool have_id = false;
+    if(id[0] == '\0') memcpy(id, found, LK_ID_LEN);
+}
+
+/* Decodes one message or message pack. The Basic ID goes to id only when the
+ * whole container is accepted, and never replaces an ID already there. */
+static bool lk_odid_decode_(const uint8_t *d, size_t n, char id[LK_ID_LEN])
+{
+    char found[LK_ID_LEN] = {0};
+    bool ok = false;
     if(d == NULL || n == 0U) return false;
-    if(id != NULL && id_cap > 0U) id[0] = '\0';
     if((d[0] >> 4) == 0xFU)
     {
         if(n < 3U || d[1] != 25U) return false;
@@ -397,22 +392,27 @@ static bool lk_odid_decode_(const uint8_t *d, size_t n, char *id, size_t id_cap)
             seen[kind]++;
         }
         if(seen[0] > 2U || seen[1] > 1U || seen[3] > 1U || seen[4] > 1U || seen[5] > 1U) return false;
-        bool any = false;
         for(size_t i = 0; i < count; ++i)
         {
-            any |= lk_odid_message_(d + 3 + i * 25U, id, id_cap, &have_id);
+            ok |= lk_odid_message_(d + 3 + i * 25U, found);
         }
-        return any;
     }
-    if(n != 25U || (d[0] >> 4) > 5U) return false;
-    return lk_odid_message_(d, id, id_cap, &have_id);
+    else
+    {
+        if(n != 25U || (d[0] >> 4) > 5U) return false;
+        ok = lk_odid_message_(d, found);
+    }
+    if(ok) lk_odid_keep_(id, found);
+    return ok;
 }
 
-/* Wi-Fi NAN service discovery frame carrying OpenDroneID. */
-static bool lk_odid_nan_(const uint8_t *p, size_t n, char *id, size_t id_cap)
+/* Wi-Fi NAN service discovery frame carrying OpenDroneID. The Basic ID is
+ * kept only when the whole frame is accepted. */
+static bool lk_odid_nan_(const uint8_t *p, size_t n, char id[LK_ID_LEN])
 {
     static const uint8_t header[6] = {4, 9, 0x50, 0x6f, 0x9a, 0x13};
     static const uint8_t service[6] = {0x88, 0x69, 0x19, 0x9d, 0x92, 0x09};
+    char first[LK_ID_LEN] = {0};
     bool found = false;
     if(n < 30U || memcmp(p + 24, header, sizeof(header)) != 0) return false;
     for(size_t at = 30; at < n;)
@@ -426,11 +426,12 @@ static bool lk_odid_nan_(const uint8_t *p, size_t n, char *id, size_t id_cap)
         if(type == 3U && len >= 11U && memcmp(d, service, sizeof(service)) == 0 && d[8] == 0x10U)
         {
             const size_t info = d[9];
-            if(info != len - 10U || info < 4U || !lk_odid_decode_(d + 11, info - 1U, id, id_cap)) return false;
+            if(info != len - 10U || info < 4U || !lk_odid_decode_(d + 11, info - 1U, first)) return false;
             found = true;
         }
         at += len;
     }
+    if(found) lk_odid_keep_(id, first);
     return found;
 }
 
@@ -581,12 +582,26 @@ static char *lk_trim_(char *s)
     return s;
 }
 
+/* Names and SSIDs are matched after lk_safe_text_ turned every byte outside
+ * printable ASCII into '?', so rule text gets the same mapping. A rule with
+ * UTF-8 letters then still matches the name it was copied from. */
+static void lk_printable_(char *s)
+{
+    for(; *s != '\0'; ++s)
+    {
+        if((unsigned char)*s < 32U || (unsigned char)*s >= 127U) *s = '?';
+    }
+}
+
 int lk_rule_parse_line(const char *line, lk_rule_t *out)
 {
     char buf[LK_RULE_LINE_MAX + 1U];
     char *field[4] = {NULL, NULL, NULL, NULL};
     int count = 0;
     if(line == NULL || out == NULL) return -1;
+    /* A UTF-8 byte-order mark (Excel's "CSV UTF-8") is not part of the line. */
+    if((unsigned char)line[0] == 0xefU && (unsigned char)line[1] == 0xbbU && (unsigned char)line[2] == 0xbfU)
+        line += 3;
     if(strlen(line) >= sizeof(buf)) return -1;
     memcpy(buf, line, strlen(line) + 1U);
     char *s = lk_trim_(buf);
@@ -624,6 +639,7 @@ int lk_rule_parse_line(const char *line, lk_rule_t *out)
         const size_t n = strlen(value);
         if(n == 0U || n >= sizeof(out->text)) return -1;
         memcpy(out->text, value, n + 1U);
+        lk_printable_(out->text);
     }
     else if(lk_iequal_(kind, "company") || lk_iequal_(kind, "uuid16"))
     {
@@ -636,10 +652,7 @@ int lk_rule_parse_line(const char *line, lk_rule_t *out)
     }
     const char *label = (count >= 4 && field[3][0] != '\0') ? field[3] : value;
     (void)snprintf(out->label, sizeof(out->label), "%s", label);
-    for(char *p = out->label; *p != '\0'; ++p)
-    {
-        if((unsigned char)*p < 32U || (unsigned char)*p >= 127U) *p = '?';
-    }
+    lk_printable_(out->label);
     return 1;
 }
 
@@ -686,7 +699,10 @@ static lk_match_t lk_apply_rules_(lk_match_t current, const lk_rule_input_t *in)
 /* BLE                                                                      */
 /* ======================================================================== */
 
-#define LK_MAX_IDS (12U)
+/* A legacy advertisement and its scan response (31 bytes each) carry at most
+ * 14 16-bit UUIDs or 7 manufacturer fields per segment. */
+#define LK_MAX_UUIDS     (28U)
+#define LK_MAX_COMPANIES (14U)
 
 typedef struct
 {
@@ -696,16 +712,15 @@ typedef struct
     bool remote_id;
     uint8_t raven_services;
     uint16_t appearance;
-    uint16_t companies[LK_MAX_IDS];
+    uint16_t companies[LK_MAX_COMPANIES];
     size_t company_count;
-    uint16_t uuids[LK_MAX_IDS];
+    uint16_t uuids[LK_MAX_UUIDS];
     size_t uuid_count;
-    uint8_t axon;  /* Axon evidence signals gathered from the payload */
 } lk_ble_state_t;
 
 static void lk_ble_service_(lk_ble_state_t *st, uint16_t uuid)
 {
-    if(st->uuid_count < LK_MAX_IDS) st->uuids[st->uuid_count++] = uuid;
+    if(st->uuid_count < LK_MAX_UUIDS) st->uuids[st->uuid_count++] = uuid;
     st->findmy |= uuid == 0xfd44U;
     st->flipper |= uuid >= 0x3080U && uuid <= 0x3083U;
     st->axon_service |= lk_axon_service_id_(uuid);
@@ -725,8 +740,8 @@ static void lk_ble_service_(lk_ble_state_t *st, uint16_t uuid)
     }
 }
 
-/* Parses one AD segment. Returns false when the segment is malformed. The
- * Axon signals of complete fields are retained even if a later field is bad. */
+/* Parses one AD segment strictly (reference parseBle). Returns false at the
+ * first malformed field; the caller then discards the payload's evidence. */
 static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_result_t *out)
 {
     for(size_t o = 0; o < n;)
@@ -744,15 +759,11 @@ static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_r
         if(t == 0x20 && z < 4U) return false;
         if(t == 0x21 && z < 16U) return false;
         if(t == 0x19 && z == 2U) st->appearance = (uint16_t)(d[0] | ((uint16_t)d[1] << 8));
-        if((t == 8 || t == 9) && z > 0U)
-        {
-            lk_safe_text_(out->name, sizeof(out->name), d, z);
-            if(lk_axon_name_(d, z)) st->axon |= AXON_NAME;
-        }
+        if((t == 8 || t == 9) && z > 0U) lk_safe_text_(out->name, sizeof(out->name), d, z);
         if(t == 0xff && z >= 2U)
         {
             const uint16_t id = (uint16_t)(d[0] | ((uint16_t)d[1] << 8));
-            if(st->company_count < LK_MAX_IDS) st->companies[st->company_count++] = id;
+            if(st->company_count < LK_MAX_COMPANIES) st->companies[st->company_count++] = id;
             st->axon_company |= id == 0x034dU;
             st->xuntong |= id == 0x09c8U;
             st->lux |= id == 0x0d53U;
@@ -764,7 +775,6 @@ static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_r
             st->ibeacon_extra |= id == 0x004cU && z > 25U && d[2] == 2 && d[3] == 0x15;
             st->apple_pairing |= id == 0x004cU && z == 29U;
             if(id == 0x004cU && z >= 4U) st->findmy |= d[2] == 0x12 && d[3] == 0x19 && z >= 29U;
-            if(id == 0x034dU) st->axon |= AXON_COMPANY;
         }
         const size_t width = (t == 2 || t == 3 || t == 0x16) ? 2U
                            : (t == 4 || t == 5 || t == 0x20) ? 4U
@@ -775,18 +785,7 @@ static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_r
             for(size_t j = 0; j + width <= z; j += width)
             {
                 uint16_t uuid;
-                if(lk_assigned_uuid16_(d + j, width, &uuid))
-                {
-                    lk_ble_service_(st, uuid);
-                    if(lk_axon_service_id_(uuid)) st->axon |= AXON_SERVICE;
-                }
-                else if(width >= 4U)
-                {
-                    /* AXEOFF compatibility: partial 32/128-bit UUID match. */
-                    const uint8_t *short_part = d + j + (width == 16U ? 12U : 0U);
-                    if(lk_axon_service_id_((uint16_t)(short_part[0] | ((uint16_t)short_part[1] << 8))))
-                        st->axon |= AXON_COMPAT;
-                }
+                if(lk_assigned_uuid16_(d + j, width, &uuid)) lk_ble_service_(st, uuid);
                 if(service_data) break;
             }
         }
@@ -798,7 +797,7 @@ static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_r
             st->google |= data_uuid == 0xfeaaU && (body[0] == 0x40 || body[0] == 0x41) &&
                           (size == 21U || size == 22U || size == 33U || size == 34U);
             if(data_uuid == 0xfffaU && size >= 27U && body[0] == 0x0d &&
-               lk_odid_decode_(body + 2, size - 2U, out->drone_id, sizeof(out->drone_id)))
+               lk_odid_decode_(body + 2, size - 2U, out->drone_id))
             {
                 st->remote_id = true;
             }
@@ -825,11 +824,57 @@ static bool lk_ble_segment_(const uint8_t *p, size_t n, lk_ble_state_t *st, lk_r
            (lk_bytes_contain_(d, z, "BWCDEVICE") || lk_bytes_contain_(d, z, "ECIVEDCWB")))
         {
             st->axon_bwc = true;
-            st->axon |= AXON_BWC;
         }
         o += l;
     }
     return true;
+}
+
+/* Axon signals of one AD segment, gathered leniently like the reference's
+ * inspectAxonBle: a malformed UUID list or service-data field is skipped, a
+ * zero length or a length overrun ends the segment, and only complete fields
+ * count, so Axon fields next to a damaged one are still seen. */
+static uint8_t lk_axon_ble_(const uint8_t *p, size_t n)
+{
+    uint8_t signals = 0;
+    for(size_t o = 0; o < n;)
+    {
+        const uint8_t l = p[o++];
+        if(l == 0U || l > n - o) break;
+        const uint8_t t = p[o];
+        const uint8_t *d = p + o + 1;
+        const size_t z = (size_t)l - 1U;
+        if(t == 0xff && z >= 2U && d[0] == 0x4dU && d[1] == 0x03U) signals |= AXON_COMPANY;
+        if((t == 0xff || t == 0x21 || t == 6 || t == 7) &&
+           (lk_bytes_contain_(d, z, "BWCDEVICE") || lk_bytes_contain_(d, z, "ECIVEDCWB")))
+            signals |= AXON_BWC;
+        if((t == 8 || t == 9) && lk_axon_name_(d, z)) signals |= AXON_NAME;
+        const size_t width = (t == 2 || t == 3 || t == 0x16) ? 2U
+                           : (t == 4 || t == 5 || t == 0x20) ? 4U
+                           : (t == 6 || t == 7 || t == 0x21) ? 16U : 0U;
+        const bool service_data = t == 0x16 || t == 0x20 || t == 0x21;
+        if(width != 0U && z >= width && (service_data || z % width == 0U))
+        {
+            for(size_t j = 0; j + width <= z; j += width)
+            {
+                uint16_t uuid;
+                if(lk_assigned_uuid16_(d + j, width, &uuid) && lk_axon_service_id_(uuid))
+                {
+                    signals |= AXON_SERVICE;
+                }
+                else if(width >= 4U)
+                {
+                    /* AXEOFF compatibility: partial 32/128-bit UUID match. */
+                    const uint8_t *short_part = d + j + (width == 16U ? 12U : 0U);
+                    if(lk_axon_service_id_((uint16_t)(short_part[0] | ((uint16_t)short_part[1] << 8))))
+                        signals |= AXON_COMPAT;
+                }
+                if(service_data) break;
+            }
+        }
+        o += l;
+    }
+    return signals;
 }
 
 bool lk_classify_ble(const uint8_t *adv, size_t adv_len,
@@ -844,17 +889,21 @@ bool lk_classify_ble(const uint8_t *adv, size_t adv_len,
     out->match = LK_NO_MATCH;
     const bool public_address = addr_type == 0U || addr_type == 2U;
 
-    /* Both segments are always walked so complete Axon fields survive a
-     * damaged neighbour; any malformed segment invalidates the payload. */
+    /* A malformed field in either segment invalidates the whole payload. */
     bool valid = true;
     if(adv != NULL && adv_len > 0U) valid = lk_ble_segment_(adv, adv_len, &st, out);
-    if(rsp != NULL && rsp_len > 0U) valid = lk_ble_segment_(rsp, rsp_len, &st, out) && valid;
+    if(valid && rsp != NULL && rsp_len > 0U) valid = lk_ble_segment_(rsp, rsp_len, &st, out);
     out->payload_valid = valid;
 
+    /* Axon signals come from a separate lenient walk, so complete Axon
+     * fields count even when the payload is malformed (reference axon.h). */
+    uint8_t axon = 0;
+    if(adv != NULL) axon |= lk_axon_ble_(adv, adv_len);
+    if(rsp != NULL) axon |= lk_axon_ble_(rsp, rsp_len);
     /* Axon address clues (public identity addresses count as public). */
-    if(lk_axon_prefix_(mac)) st.axon |= public_address ? AXON_OUI : AXON_COMPAT;
-    if(public_address && lk_axon_research_prefix_(mac)) st.axon |= AXON_RESEARCH;
-    if(public_address && lk_bodycam_prefix_(mac)) st.axon |= AXON_BODYCAM_VENDOR;
+    if(lk_axon_prefix_(mac)) axon |= public_address ? AXON_OUI : AXON_COMPAT;
+    if(public_address && lk_axon_research_prefix_(mac)) axon |= AXON_RESEARCH;
+    if(public_address && lk_bodycam_prefix_(mac)) axon |= AXON_BODYCAM_VENDOR;
 
     lk_match_t m = LK_NO_MATCH;
     if(valid)
@@ -927,13 +976,16 @@ bool lk_classify_ble(const uint8_t *adv, size_t adv_len,
     }
     else
     {
-        /* Malformed payload: names/services are untrusted; keep only Axon
-         * signals gathered from complete fields before the damage. */
+        /* Malformed payload: its name, services and IDs are untrusted and
+         * dropped. Axon signals from complete fields (above) and address
+         * evidence (below) still apply. The reference keeps only the Axon
+         * signals; LOOKOUT also keeps address evidence on purpose, because
+         * it describes the transmitter, not the payload (docs/LOOKOUT.md). */
         out->name[0] = '\0';
         out->drone_id[0] = '\0';
     }
     m = lk_address_hint(mac, public_address, m);
-    m = lk_with_axon_(m, st.axon);
+    m = lk_with_axon_(m, axon);
 
     lk_rule_input_t rin = {
         .mac = mac,
@@ -955,7 +1007,54 @@ bool lk_classify_ble(const uint8_t *adv, size_t adv_len,
 /* Wi-Fi                                                                    */
 /* ======================================================================== */
 
-/* Bounded extraction of a Pwnagotchi peer name from beacon text. */
+/* Reference validSecurityIE: an RSN (48) or WPA vendor element needs version
+ * 1, a group cipher, non-empty pairwise and AKM suite lists that fit, then
+ * optional capabilities, PMKIDs (RSN only) and a group management cipher. */
+static bool lk_security_ie_ok_(const uint8_t *d, size_t n, bool rsn)
+{
+    if(n < 8U || d[0] != 1U || d[1] != 0U) return false;
+    size_t at = 6;
+    for(int list = 0; list < 2; ++list)
+    {
+        if(n - at < 2U) return false;
+        const size_t count = (size_t)d[at] | ((size_t)d[at + 1] << 8);
+        at += 2U;
+        if(count == 0U || count > (n - at) / 4U) return false;
+        at += count * 4U;
+    }
+    if(at == n) return true;
+    if(n - at < 2U) return false;
+    at += 2U; /* capabilities */
+    if(at == n) return true;
+    if(!rsn || n - at < 2U) return false;
+    const size_t pmkids = (size_t)d[at] | ((size_t)d[at + 1] << 8);
+    at += 2U;
+    if(pmkids > (n - at) / 16U) return false;
+    at += pmkids * 16U;
+    return at == n || n - at == 4U; /* optional group management cipher */
+}
+
+/* Axon name evidence from the SSIDs of a beacon or probe response, gathered
+ * like the reference's inspectAxonWifi: every other element is skipped and
+ * the walk stops only at a length overrun. A probe request is not used,
+ * because a directed probe's SSID names its destination, not its sender. */
+static uint8_t lk_axon_wifi_names_(const uint8_t *p, size_t n)
+{
+    uint8_t signals = 0;
+    for(size_t at = 36; at + 2U <= n;)
+    {
+        const uint8_t id = p[at++];
+        const uint8_t len = p[at++];
+        if(len > n - at) break;
+        if(id == 0U && len > 0U && len <= 32U && lk_axon_name_(p + at, len)) signals |= AXON_NAME;
+        at += len;
+    }
+    return signals;
+}
+
+/* Bounded extraction of a Pwnagotchi peer name from beacon text. Adapted,
+ * through Dragon Detector, from ESP32 Marauder's beaconSnifferCallback /
+ * processPwnagotchiBeacon (MIT, Copyright (c) 2020 Just Call Me Koko). */
 static bool lk_peer_name_(const uint8_t *data, size_t size, char *name, size_t cap)
 {
     if(cap == 0U || !lk_bytes_contain_(data, size, "\"pwnd_tot\"")) return false;
@@ -993,10 +1092,14 @@ bool lk_classify_wifi(const uint8_t *p, size_t n, lk_result_t *out)
     const bool protected_frame = (p[1] & 0x40U) != 0U;
     const bool beacon = type == 0U && (sub == 8U || sub == 5U);
     const bool probe = type == 0U && sub == 4U;
+    const bool deauth = type == 0U && (sub == 12U || sub == 10U);
     lk_match_t m = LK_NO_MATCH;
     uint8_t axon = 0;
     bool valid = true;
     char ssid[LK_NAME_LEN] = {0};
+
+    /* A deauthentication or disassociation frame needs its reason code. */
+    if(deauth && n < 26U) valid = false;
 
     if(beacon || probe)
     {
@@ -1021,12 +1124,22 @@ bool lk_classify_wifi(const uint8_t *p, size_t n, lk_result_t *out)
                     break;
                 }
                 lk_safe_text_(ssid, sizeof(ssid), body, len);
-                /* A directed probe's SSID names its destination, not its sender. */
-                if(beacon && lk_axon_name_(body, len)) axon |= AXON_NAME;
+            }
+            /* RSN and WPA elements must be well formed (reference parseWifi). */
+            if(id == 48U && !lk_security_ie_ok_(body, len, true))
+            {
+                valid = false;
+                break;
+            }
+            if(id == 221U && len >= 4U && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 && body[3] == 0x01 &&
+               !lk_security_ie_ok_(body + 4, (size_t)len - 4U, false))
+            {
+                valid = false;
+                break;
             }
             if(id == 3U && len == 1U) out->channel = body[0];
             if(beacon && id == 221U && len >= 8U && body[0] == 0xfa && body[1] == 0x0b && body[2] == 0xbc &&
-               body[3] == 0x0d && lk_odid_decode_(body + 5, (size_t)len - 5U, out->drone_id, sizeof(out->drone_id)))
+               body[3] == 0x0d && lk_odid_decode_(body + 5, (size_t)len - 5U, out->drone_id))
             {
                 out->remote_id = true;
             }
@@ -1075,8 +1188,7 @@ bool lk_classify_wifi(const uint8_t *p, size_t n, lk_result_t *out)
                           "Pwnagotchi peer name + counter fields; spoofable");
                 (void)snprintf(out->name, sizeof(out->name), "%s", peer);
             }
-            else if(beacon && m.confidence == LK_CONF_NONE && source[0] == 0x00 && source[1] == 0x13 &&
-                    source[2] == 0x37)
+            else if(m.confidence == LK_CONF_NONE && source[0] == 0x00 && source[1] == 0x13 && source[2] == 0x37)
             {
                 m = lk_m_(LK_CAT_HACKTOOL, LK_CONF_WEAK, "Marauder OUI heuristic; Pager model unverified");
             }
@@ -1088,16 +1200,18 @@ bool lk_classify_wifi(const uint8_t *p, size_t n, lk_result_t *out)
             out->channel = 0;
         }
     }
-    if(type == 0U && sub == 13U && !protected_frame &&
-       lk_odid_nan_(p, n, out->drone_id, sizeof(out->drone_id)))
+    if(type == 0U && sub == 13U && !protected_frame && lk_odid_nan_(p, n, out->drone_id))
     {
         out->remote_id = true;
     }
     if(out->remote_id)
         m = lk_m_(LK_CAT_DRONE, LK_CONF_STRONG, "Decoded Remote ID broadcast; identity self-reported");
 
-    /* Address evidence is independent of SSID/IE decoding. */
+    /* Address evidence applies whether or not the body parsed. The reference
+     * applies it to well-formed frames only; LOOKOUT keeps it on purpose,
+     * because it describes the transmitter (docs/LOOKOUT.md). */
     m = lk_address_hint(source, true, m);
+    if(beacon) axon |= lk_axon_wifi_names_(p, n);
     if(lk_axon_prefix_(source)) axon |= AXON_OUI;
     else if(lk_bodycam_prefix_(source)) axon |= AXON_BODYCAM_VENDOR;
     else if(lk_axon_research_prefix_(source)) axon |= AXON_RESEARCH;

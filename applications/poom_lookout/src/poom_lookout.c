@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "esp_gap_ble_api.h"
 #include "esp_heap_caps.h"
@@ -51,6 +52,9 @@ static const char *TAG = "lookout";
 #define LK_RULES_FILE_MAX   (16384U)
 #define LK_SEEN_CACHE       (16U)
 #define LK_DRAIN_MAX        (32U)     /* observations per pass, so hopping never stalls */
+#define LK_LOG_SYNC_MS      (1000U)   /* commit logged rows to the card at most this late */
+#define LK_HUNT_REBUILD_MS  (2000U)   /* type hunt: refresh the members' channel list */
+#define LK_HUNT_DISCOVER    (4U)      /* type hunt: every 4th hop visits the full list */
 
 /* 1/6/11 are revisited often: most infrastructure sits there. */
 static const uint8_t s_channels_24[] = {
@@ -72,7 +76,7 @@ typedef struct
     uint8_t confidence;
     uint8_t channel;
     int8_t rssi;
-    bool remote_id;
+    bool remote_id;         /* name is a decoded Remote ID basic ID */
     const char *evidence;
     char name[LK_NAME_LEN];
 } lk_obs_t;
@@ -97,7 +101,8 @@ typedef struct
     size_t rule_count;
     FILE *log;
     bool sd_mounted_by_us;
-    bool log_header_needed;
+    bool log_dirty;          /* rows written since the last fsync */
+    uint32_t log_dirty_ms;   /* when the first of them was written */
 
     SemaphoreHandle_t lock;
     QueueHandle_t queue;
@@ -278,10 +283,21 @@ static void lk_ble_cb_(const esp_ble_gap_cb_param_t *p)
     obs.category = r.match.category;
     obs.confidence = r.match.confidence;
     obs.rssi = rssi;
-    obs.remote_id = r.remote_id;
+    obs.remote_id = r.remote_id && r.drone_id[0] != '\0';
     obs.evidence = r.match.evidence;
-    (void)snprintf(obs.name, sizeof(obs.name), "%s", r.remote_id && r.drone_id[0] ? r.drone_id : r.name);
+    (void)snprintf(obs.name, sizeof(obs.name), "%s", obs.remote_id ? r.drone_id : r.name);
     lk_enqueue_(&obs);
+}
+
+/* The channel a Wi-Fi transmitter is on: a beacon's DS Parameter Set when
+ * it names a 2.4 GHz channel next to the one the frame arrived on (adjacent
+ * 2.4 GHz channels overlap), else the channel the radio is tuned to. 5 GHz
+ * channels do not overlap, so there the tuned channel is always right. */
+static uint8_t lk_frame_channel_(uint8_t ds, uint8_t rx)
+{
+    if(ds == 0U || ds == rx || rx < 1U || rx > 13U || ds > 13U) return rx;
+    const uint8_t gap = ds > rx ? (uint8_t)(ds - rx) : (uint8_t)(rx - ds);
+    return gap <= 4U ? ds : rx;
 }
 
 static void lk_wifi_cb_(void *buffer, wifi_promiscuous_pkt_type_t type)
@@ -302,9 +318,9 @@ static void lk_wifi_cb_(void *buffer, wifi_promiscuous_pkt_type_t type)
     uint8_t min_conf = LK_CONF_STRONG;
     if(hit) lk_filter_snapshot_(&mask, &min_conf);
     const bool graded = hit && r.match.category < LK_CAT_COUNT && r.match.confidence >= min_conf;
+    const uint8_t channel = lk_frame_channel_(r.channel, (uint8_t)pkt->rx_ctrl.channel);
     if((frame[0] & 3U) == 0U)
-        lk_hunt_feed_(LK_TR_WIFI, frame + 10, rssi, graded ? r.match.category : LK_CAT_NONE,
-                      (uint8_t)pkt->rx_ctrl.channel, now);
+        lk_hunt_feed_(LK_TR_WIFI, frame + 10, rssi, graded ? r.match.category : LK_CAT_NONE, channel, now);
     if(!graded || (mask & (1UL << r.match.category)) == 0U) return;
     if(lk_seen_recently_(s_seen_wifi, &s_seen_wifi_i, frame + 10, r.match.category, r.match.confidence, now))
         return;
@@ -313,11 +329,11 @@ static void lk_wifi_cb_(void *buffer, wifi_promiscuous_pkt_type_t type)
     obs.transport = LK_TR_WIFI;
     obs.category = r.match.category;
     obs.confidence = r.match.confidence;
-    obs.channel = r.channel != 0U ? r.channel : (uint8_t)pkt->rx_ctrl.channel;
+    obs.channel = channel;
     obs.rssi = rssi;
-    obs.remote_id = r.remote_id;
+    obs.remote_id = r.remote_id && r.drone_id[0] != '\0';
     obs.evidence = r.match.evidence;
-    (void)snprintf(obs.name, sizeof(obs.name), "%s", r.remote_id && r.drone_id[0] ? r.drone_id : r.name);
+    (void)snprintf(obs.name, sizeof(obs.name), "%s", obs.remote_id ? r.drone_id : r.name);
     lk_enqueue_(&obs);
 }
 
@@ -394,8 +410,7 @@ static esp_err_t lk_wifi_start_(lk_engine_t *e, uint8_t first_channel)
         return err;
     }
     e->wifi_on = true;
-    e->cur_channel = first_channel;
-    (void)esp_wifi_set_channel(first_channel, WIFI_SECOND_CHAN_NONE);
+    if(esp_wifi_set_channel(first_channel, WIFI_SECOND_CHAN_NONE) == ESP_OK) e->cur_channel = first_channel;
     return ESP_OK;
 }
 
@@ -428,22 +443,27 @@ static void lk_event_push_(lk_engine_t *e, const lk_device_t *d)
     memcpy(ev->name, d->name, sizeof(ev->name));
 }
 
-/* Make room: evict the least useful entry (lowest priority, then oldest). */
-static lk_device_t *lk_evict_(lk_engine_t *e, uint32_t now)
+/* Make room in a full table: the victim is the entry of the lowest type
+ * priority, and among those the one silent the longest. Returns NULL when
+ * every entry outranks the newcomer, which is then not tracked. */
+static lk_device_t *lk_evict_(lk_engine_t *e, uint8_t newcomer_category, uint32_t now)
 {
     size_t victim = 0;
-    uint32_t worst = 0;
+    uint8_t victim_prio = 0;
+    uint32_t victim_quiet = 0;
     for(size_t i = 0; i < e->device_count; ++i)
     {
         const lk_device_t *d = &e->devices[i];
         const uint8_t prio = lk_category_priority(d->category);
-        const uint32_t score = (uint32_t)(now - d->last_ms) / 1000U + (uint32_t)(100U - (prio > 100U ? 100U : prio)) * 30U;
-        if(i == 0U || score > worst)
+        const uint32_t quiet = (uint32_t)(now - d->last_ms);
+        if(i == 0U || prio < victim_prio || (prio == victim_prio && quiet > victim_quiet))
         {
-            worst = score;
             victim = i;
+            victim_prio = prio;
+            victim_quiet = quiet;
         }
     }
+    if(e->device_count == 0U || victim_prio > lk_category_priority(newcomer_category)) return NULL;
     return &e->devices[victim];
 }
 
@@ -464,7 +484,15 @@ static bool lk_ingest_(lk_engine_t *e, const lk_obs_t *o, uint32_t now, lk_devic
     }
     if(d == NULL)
     {
-        d = e->device_count < LK_MAX_DEVICES ? &e->devices[e->device_count++] : lk_evict_(e, now);
+        if(e->device_count < LK_MAX_DEVICES)
+        {
+            d = &e->devices[e->device_count++];
+        }
+        else
+        {
+            d = lk_evict_(e, o->category, now);
+            if(d == NULL) return false;  /* full of more important devices */
+        }
         memset(d, 0, sizeof(*d));
         memcpy(d->addr, o->addr, 6);
         d->transport = o->transport;
@@ -494,7 +522,7 @@ static bool lk_ingest_(lk_engine_t *e, const lk_obs_t *o, uint32_t now, lk_devic
     if(o->rssi > d->best_rssi) d->best_rssi = o->rssi;
     if(o->channel != 0U) d->channel = o->channel;
     d->remote_id = d->remote_id || o->remote_id;
-    /* A decoded Remote ID serial is never replaced by a plain name. */
+    /* A decoded Remote ID basic ID is never replaced by a plain name. */
     if(o->name[0] != '\0' && (o->remote_id || !d->remote_id)) memcpy(d->name, o->name, sizeof(d->name));
     if(d->hits < UINT16_MAX) d->hits++;
     d->last_ms = now;
@@ -529,6 +557,11 @@ static void lk_rules_load_(lk_engine_t *e)
     FILE *f = fopen(path, "r");
     if(f == NULL) return;
     e->rules_file_found = true;
+    /* Skip a UTF-8 byte-order mark (Excel's "CSV UTF-8"), so it neither
+     * hides the first line nor counts toward its length. */
+    unsigned char bom[3];
+    if(fread(bom, 1, sizeof(bom), f) != sizeof(bom) || bom[0] != 0xefU || bom[1] != 0xbbU || bom[2] != 0xbfU)
+        rewind(f);
     lk_rule_t *rules = lk_alloc_(sizeof(lk_rule_t) * LK_RULES_MAX);
     if(rules == NULL)
     {
@@ -578,9 +611,13 @@ static void lk_rules_load_(lk_engine_t *e)
     ESP_LOGI(TAG, "watch list: %u rules", (unsigned)count);
 }
 
+/* One quoted CSV field. Names come from the air, so a field that a
+ * spreadsheet would read as a formula (= + - @ first) gets a leading quote
+ * mark, as OWASP's CSV-injection guidance recommends. */
 static void lk_csv_field_(FILE *f, const char *s)
 {
     fputc('"', f);
+    if(s != NULL && (*s == '=' || *s == '+' || *s == '-' || *s == '@')) fputc('\'', f);
     for(; s != NULL && *s != '\0'; ++s)
     {
         if(*s == '"') fputc('"', f);
@@ -593,8 +630,22 @@ static void lk_log_close_(lk_engine_t *e)
 {
     if(e->log != NULL)
     {
-        fclose(e->log);
+        fclose(e->log);  /* FATFS commits the file on close */
         e->log = NULL;
+    }
+    e->log_dirty = false;
+}
+
+/* fflush() only hands rows to FATFS; fsync() commits them and the file size
+ * to the card, so a power cut or a pulled card loses at most about a second. */
+static void lk_log_sync_(lk_engine_t *e)
+{
+    if(e->log == NULL || !e->log_dirty) return;
+    e->log_dirty = false;
+    if(fsync(fileno(e->log)) != 0)
+    {
+        lk_log_close_(e);
+        e->log_failed = true;
     }
 }
 
@@ -632,10 +683,16 @@ static void lk_log_write_(lk_engine_t *e, const lk_device_t *d)
     fputc(',', e->log);
     lk_csv_field_(e->log, d->evidence);
     fputc('\n', e->log);
-    if(rc < 0 || fflush(e->log) != 0)
+    if(rc < 0 || ferror(e->log) || fflush(e->log) != 0)
     {
         lk_log_close_(e);
         e->log_failed = true;
+        return;
+    }
+    if(!e->log_dirty)
+    {
+        e->log_dirty = true;
+        e->log_dirty_ms = now;
     }
 }
 
@@ -670,27 +727,43 @@ static void lk_hunt_view_(lk_hunt_view_t *v)
     portEXIT_CRITICAL(&s_spin);
 }
 
-/* Channels where a category was heard (category Wi-Fi hunt). Only members
- * graded like the device list count, the same rule the hunt feed follows. */
-static size_t lk_category_channels_(lk_engine_t *e, uint8_t category, uint8_t *out, size_t cap)
+static size_t lk_add_channel_(uint8_t *list, size_t n, size_t cap, uint8_t channel)
 {
-    size_t n = 0;
+    if(channel == 0U) return n;
+    for(size_t k = 0; k < n; ++k)
+    {
+        if(list[k] == channel) return n;
+    }
+    if(n < cap) list[n++] = channel;
+    return n;
+}
+
+/* Channels of a category's Wi-Fi members (type hunt). Only members graded
+ * like the device list count, the same rule the hunt feed follows. Members
+ * heard within LK_LIVE_MS are used; when none is live, every member is.
+ * Returns false (and leaves *count alone) when the table is busy. */
+static bool lk_category_channels_(lk_engine_t *e, uint8_t category, uint32_t now, uint8_t *out, size_t cap,
+                                  size_t *count)
+{
     uint32_t mask;
     uint8_t min_conf;
+    size_t n = 0;
     lk_filter_snapshot_(&mask, &min_conf);
     (void)mask;
-    if(xSemaphoreTake(e->lock, pdMS_TO_TICKS(100)) != pdTRUE) return 0;
-    for(size_t i = 0; i < e->device_count && n < cap; ++i)
+    if(xSemaphoreTake(e->lock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    for(int pass = 0; pass < 2 && n == 0U; ++pass)
     {
-        const lk_device_t *d = &e->devices[i];
-        if(d->transport != LK_TR_WIFI || d->category != category || d->channel == 0U || d->confidence < min_conf)
-            continue;
-        bool dup = false;
-        for(size_t k = 0; k < n; ++k) dup = dup || out[k] == d->channel;
-        if(!dup) out[n++] = d->channel;
+        for(size_t i = 0; i < e->device_count; ++i)
+        {
+            const lk_device_t *d = &e->devices[i];
+            if(d->transport != LK_TR_WIFI || d->category != category || d->confidence < min_conf) continue;
+            if(pass == 0 && (uint32_t)(now - d->last_ms) > LK_LIVE_MS) continue;
+            n = lk_add_channel_(out, n, cap, d->channel);
+        }
     }
     xSemaphoreGive(e->lock);
-    return n;
+    *count = n;
+    return true;
 }
 
 enum { LK_WANT_NONE = 0, LK_WANT_BLE, LK_WANT_WIFI };
@@ -701,15 +774,24 @@ static void lk_task_(void *arg)
     uint8_t hunt_channels[24];
     size_t hunt_channel_count = 0;
     uint32_t hunt_started = 0;
-    uint32_t window_end = 0;
-    uint32_t next_hop = 0;
-    uint32_t ble_retry_at = 0;
-    uint32_t wifi_retry_at = 0;
+    uint32_t hunt_rebuilt = 0;
+    uint32_t hunt_hops = 0;
+    uint32_t window_start = 0;
+    uint32_t window_ms = 0;
+    uint32_t last_hop = 0;
+    uint32_t ble_failed_at = 0;
+    uint32_t wifi_failed_at = 0;
+    bool ble_retry_wait = false;  /* a failed start waits LK_RETRY_MS */
+    bool wifi_retry_wait = false;
     size_t hop_index = 0;
-    bool ble_turn = true; /* BLE first: trackers and Axon land fastest */
+    size_t sweep_index = 0;       /* type hunt: discovery position in the full list */
+    bool ble_turn = true;         /* BLE first: trackers and Axon land fastest */
     bool was_hunting = false;
+    bool was_both = false;
     lk_device_t pending[LK_LOG_BATCH];
 
+    /* Every timer below is an unsigned "time since", so none of them breaks
+     * when the millisecond uptime passes 2^31 or wraps after 49.7 days. */
     e->phase = LK_PHASE_STARTING;
     lk_rules_load_(e);
     s_accept = true;
@@ -729,8 +811,19 @@ static void lk_task_(void *arg)
         {
             hunt_started = now;
             hunt_channel_count = 0;
-            if(hunt.active && hunt.by_category && hunt.transport == LK_TR_WIFI)
-                hunt_channel_count = lk_category_channels_(e, hunt.category, hunt_channels, sizeof(hunt_channels));
+            hunt_hops = 0;
+        }
+        if(hunt.active && hunt.by_category && hunt.transport == LK_TR_WIFI &&
+           (hunt.changed || (uint32_t)(now - hunt_rebuilt) >= LK_HUNT_REBUILD_MS))
+        {
+            /* Where the type's members are, plus where the followed member was
+             * last heard. Rebuilt every 2 s, so members on new channels join. */
+            size_t n = 0;
+            if(lk_category_channels_(e, hunt.category, now, hunt_channels, sizeof(hunt_channels), &n))
+            {
+                hunt_channel_count = lk_add_channel_(hunt_channels, n, sizeof(hunt_channels), hunt.channel);
+                hunt_rebuilt = now;
+            }
         }
 
         const uint8_t *list = s_channels_24;
@@ -748,6 +841,8 @@ static void lk_task_(void *arg)
         const uint8_t *channels = list;
         size_t channel_count = list_len;
         uint8_t fixed_channel = 0;
+        bool discover = false;
+        bool both = false;
         if(hunt.active)
         {
             want = hunt.transport == LK_TR_BLE ? LK_WANT_BLE : LK_WANT_WIFI;
@@ -764,6 +859,7 @@ static void lk_task_(void *arg)
                 {
                     channels = hunt_channels;
                     channel_count = hunt_channel_count;
+                    discover = true;
                 }
                 /* Otherwise sweep the full list until the target is heard again. */
             }
@@ -778,18 +874,22 @@ static void lk_task_(void *arg)
         }
         else
         {
-            if(was_hunting || window_end == 0U)
+            both = true;
+            if(was_hunting || !was_both)
             {
-                window_end = now + (ble_turn ? LK_BLE_WINDOW_MS : LK_WIFI_WINDOW_MS);
+                window_start = now;
+                window_ms = ble_turn ? LK_BLE_WINDOW_MS : LK_WIFI_WINDOW_MS;
             }
-            else if((int32_t)(now - window_end) >= 0)
+            else if((uint32_t)(now - window_start) >= window_ms)
             {
                 ble_turn = !ble_turn;
-                window_end = now + (ble_turn ? LK_BLE_WINDOW_MS : LK_WIFI_WINDOW_MS);
+                window_start = now;
+                window_ms = ble_turn ? LK_BLE_WINDOW_MS : LK_WIFI_WINDOW_MS;
             }
             want = ble_turn ? LK_WANT_BLE : LK_WANT_WIFI;
         }
         was_hunting = hunt.active;
+        was_both = both;
 
         /* ---- Apply: always bring the other radio fully down first. ---- */
         if(e->ble_on && e->ble_active_now != cfg.ble_active)
@@ -808,60 +908,74 @@ static void lk_task_(void *arg)
             e->phase = LK_PHASE_SWITCHING;
             lk_wifi_stop_(e);
         }
-        if(want == LK_WANT_BLE && !e->ble_on && (int32_t)(now - ble_retry_at) >= 0)
+        if(want == LK_WANT_BLE && !e->ble_on && (!ble_retry_wait || (uint32_t)(now - ble_failed_at) >= LK_RETRY_MS))
         {
             e->phase = LK_PHASE_SWITCHING;
             e->ble_error = lk_ble_start_(e, cfg.ble_active);
-            if(e->ble_error != ESP_OK)
+            ble_retry_wait = e->ble_error != ESP_OK;
+            if(ble_retry_wait)
             {
                 ESP_LOGW(TAG, "BLE start failed: %s", esp_err_to_name(e->ble_error));
-                ble_retry_at = lk_now_ms() + LK_RETRY_MS;
-                if(!hunt.active && cfg.radios == LK_RADIOS_BOTH)
+                ble_failed_at = lk_now_ms();
+                if(both)
                 {
                     /* Give the window to Wi-Fi instead of idling. */
                     ble_turn = false;
-                    window_end = lk_now_ms() + LK_WIFI_WINDOW_MS;
+                    window_start = ble_failed_at;
+                    window_ms = LK_WIFI_WINDOW_MS;
                 }
             }
         }
-        else if(want == LK_WANT_WIFI && !e->wifi_on && (int32_t)(now - wifi_retry_at) >= 0)
+        else if(want == LK_WANT_WIFI && !e->wifi_on &&
+                (!wifi_retry_wait || (uint32_t)(now - wifi_failed_at) >= LK_RETRY_MS))
         {
             e->phase = LK_PHASE_SWITCHING;
             if(hop_index >= channel_count) hop_index = 0;
             const uint8_t first = fixed_channel != 0U ? fixed_channel : channels[hop_index];
             e->wifi_error = lk_wifi_start_(e, first);
-            if(e->wifi_error != ESP_OK)
+            wifi_retry_wait = e->wifi_error != ESP_OK;
+            if(wifi_retry_wait)
             {
                 ESP_LOGW(TAG, "Wi-Fi start failed: %s", esp_err_to_name(e->wifi_error));
-                wifi_retry_at = lk_now_ms() + LK_RETRY_MS;
-                if(!hunt.active && cfg.radios == LK_RADIOS_BOTH)
+                wifi_failed_at = lk_now_ms();
+                if(both)
                 {
                     ble_turn = true;
-                    window_end = lk_now_ms() + LK_BLE_WINDOW_MS;
+                    window_start = wifi_failed_at;
+                    window_ms = LK_BLE_WINDOW_MS;
                 }
             }
-            next_hop = lk_now_ms() + LK_HOP_MS;
+            last_hop = lk_now_ms();
         }
         e->phase = e->ble_on ? LK_PHASE_BLE : e->wifi_on ? LK_PHASE_WIFI : LK_PHASE_SWITCHING;
 
-        /* ---- Channel hopping / locking. ---- */
+        /* ---- Channel hopping / locking. The current channel only changes
+         * when the radio accepted the new one. ---- */
         if(e->wifi_on)
         {
             now = lk_now_ms();
             if(fixed_channel != 0U)
             {
-                if(e->cur_channel != fixed_channel)
-                {
+                if(e->cur_channel != fixed_channel && esp_wifi_set_channel(fixed_channel, WIFI_SECOND_CHAN_NONE) == ESP_OK)
                     e->cur_channel = fixed_channel;
-                    (void)esp_wifi_set_channel(fixed_channel, WIFI_SECOND_CHAN_NONE);
-                }
             }
-            else if((int32_t)(now - next_hop) >= 0 && channel_count > 0U)
+            else if((uint32_t)(now - last_hop) >= LK_HOP_MS && channel_count > 0U)
             {
-                hop_index = (hop_index + 1U) % channel_count;
-                e->cur_channel = channels[hop_index];
-                (void)esp_wifi_set_channel(e->cur_channel, WIFI_SECOND_CHAN_NONE);
-                next_hop = now + LK_HOP_MS;
+                uint8_t next;
+                if(discover && ++hunt_hops % LK_HUNT_DISCOVER == 0U)
+                {
+                    /* A type hunt visits the full list now and then, so a
+                     * member on another channel can be found. */
+                    sweep_index = (sweep_index + 1U) % list_len;
+                    next = list[sweep_index];
+                }
+                else
+                {
+                    hop_index = (hop_index + 1U) % channel_count;
+                    next = channels[hop_index];
+                }
+                if(esp_wifi_set_channel(next, WIFI_SECOND_CHAN_NONE) == ESP_OK) e->cur_channel = next;
+                last_hop = now;
             }
         }
 
@@ -896,6 +1010,7 @@ static void lk_task_(void *arg)
         if(cfg.sd_log)
         {
             for(size_t i = 0; i < pending_count; ++i) lk_log_write_(e, &pending[i]);
+            if(e->log_dirty && (uint32_t)(lk_now_ms() - e->log_dirty_ms) >= LK_LOG_SYNC_MS) lk_log_sync_(e);
         }
     }
 
@@ -929,10 +1044,31 @@ static void lk_free_engine_(lk_engine_t *e)
     free(e);
 }
 
+/* Frees a stopped engine. Only call once its task has finished. */
+static void lk_engine_reap_(lk_engine_t *e)
+{
+    /* Let any receive callback that passed the s_accept check finish. */
+    vTaskDelay(pdMS_TO_TICKS(50));
+    s_queue = NULL;
+    lk_rules_set(NULL, 0);
+    if(e->sd_mounted_by_us) (void)sd_card_unmount();
+    portENTER_CRITICAL(&s_spin);
+    memset(&s_hunt, 0, sizeof(s_hunt));
+    s_hunt_on = false;
+    s_lk = NULL;
+    portEXIT_CRITICAL(&s_spin);
+    lk_free_engine_(e);
+}
+
 esp_err_t lk_engine_start(const lk_config_t *cfg)
 {
     if(cfg == NULL) return ESP_ERR_INVALID_ARG;
-    if(s_lk != NULL) return ESP_ERR_INVALID_STATE;
+    if(s_lk != NULL)
+    {
+        /* An earlier stop timed out: finish it now if its task is done. */
+        if(!s_task_done) return ESP_ERR_INVALID_STATE;
+        lk_engine_reap_(s_lk);
+    }
     lk_engine_t *e = lk_alloc_(sizeof(*e));
     if(e == NULL) return ESP_ERR_NO_MEM;
     e->devices = lk_alloc_(sizeof(lk_device_t) * LK_MAX_DEVICES);
@@ -976,31 +1112,23 @@ esp_err_t lk_engine_start(const lk_config_t *cfg)
     return ESP_OK;
 }
 
-void lk_engine_stop(void)
+esp_err_t lk_engine_stop(void)
 {
     lk_engine_t *e = s_lk;
-    if(e == NULL) return;
+    if(e == NULL) return ESP_OK;
     s_stop = true;
     const uint32_t start = lk_now_ms();
     while(!s_task_done && (uint32_t)(lk_now_ms() - start) < LK_STOP_WAIT_MS) vTaskDelay(pdMS_TO_TICKS(20));
     s_accept = false;
     if(!s_task_done)
     {
-        /* Never free memory a running task may still touch. */
-        ESP_LOGE(TAG, "engine task did not stop; keeping its state");
-        return;
+        /* Never free memory a running task may still touch. The next stop
+         * or start finishes the cleanup once the task is done. */
+        ESP_LOGE(TAG, "engine task did not stop in time");
+        return ESP_ERR_TIMEOUT;
     }
-    /* Let any receive callback that passed the s_accept check finish. */
-    vTaskDelay(pdMS_TO_TICKS(50));
-    s_queue = NULL;
-    lk_rules_set(NULL, 0);
-    if(e->sd_mounted_by_us) (void)sd_card_unmount();
-    portENTER_CRITICAL(&s_spin);
-    memset(&s_hunt, 0, sizeof(s_hunt));
-    s_hunt_on = false;
-    s_lk = NULL;
-    portEXIT_CRITICAL(&s_spin);
-    lk_free_engine_(e);
+    lk_engine_reap_(e);
+    return ESP_OK;
 }
 
 bool lk_engine_running(void)

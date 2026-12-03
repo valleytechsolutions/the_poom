@@ -7,6 +7,12 @@
 // FreeRTOS, then:
 //   - checks preferences, rows, per-type alerts, fox hunt math, input,
 //     footers/headers fitting the 128x64 screen and the app lifecycle;
+//   - drives the real UI task with a key script on a fake clock (toasts clear
+//     on still screens, TARGETS and SETTINGS by key, the alert task's buzzer
+//     level is restored on exit, a stop request waits for the radio engine);
+//   - keeps every timer working past 2^31 ms of uptime and across the wrap;
+//   - shows radio and SD log errors, a bad watch-list line, and a radio
+//     engine that does not stop in time ("RADIO BUSY");
 //   - writes every screen's framebuffer to <out_dir>/<screen>.bin (1024-byte
 //     SSD1306 page layout) for tests/host/lookout_ui/render_screens.py.
 //
@@ -71,8 +77,12 @@ BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t wait)
     return pdTRUE;
 }
 
+/* Test hook, run before every receive (key scripts, the alert task budget). */
+static void (*s_on_receive)(QueueHandle_t q, TickType_t wait);
+
 BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t wait)
 {
+    if(s_on_receive != NULL) s_on_receive(q, wait);
     if(q == NULL || q->count == 0U)
     {
         g_fake_us += (int64_t)wait * 1000;
@@ -94,6 +104,7 @@ void vQueueDelete(QueueHandle_t q)
 static int s_tasks_created;
 static TaskFunction_t s_ui_fn;
 static void *s_ui_arg;
+static TaskFunction_t s_fx_fn;
 static bool s_fail_task_create;
 
 BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack, void *arg, UBaseType_t prio,
@@ -108,6 +119,7 @@ BaseType_t xTaskCreate(TaskFunction_t fn, const char *name, uint32_t stack, void
         s_ui_fn = fn;
         s_ui_arg = arg;
     }
+    if(strcmp(name, "lookout_fx") == 0) s_fx_fn = fn;
     if(out != NULL) *out = (TaskHandle_t)1;
     return pdPASS;
 }
@@ -304,6 +316,7 @@ static lk_config_t s_cfg;
 static bool s_running;
 static int s_starts;
 static int s_stops;
+static int s_stop_fail;   /* the next N stops time out (engine task still busy) */
 static lk_hunt_status_t s_hunt;
 static lk_stats_t s_stats;
 
@@ -321,11 +334,19 @@ esp_err_t lk_engine_start(const lk_config_t *cfg)
     return ESP_OK;
 }
 
-void lk_engine_stop(void)
+esp_err_t lk_engine_stop(void)
 {
-    if(s_running) s_stops++;
+    if(!s_running) return ESP_OK;
+    if(s_stop_fail > 0)
+    {
+        s_stop_fail--;
+        g_fake_us += 8000LL * 1000LL;   /* the engine's bounded wait */
+        return ESP_ERR_TIMEOUT;
+    }
+    s_stops++;
     s_running = false;
     memset(&s_hunt, 0, sizeof(s_hunt));
+    return ESP_OK;
 }
 
 bool lk_engine_running(void) { return s_running; }
@@ -469,6 +490,7 @@ static void fake_event_(uint8_t cat, int8_t rssi, const char *name)
 /* ======================================================================== */
 
 #include "../../applications/poom_app_pack/src/menu_lookout.c"
+#include "lookout_vendor_table.inc"   /* vendor evidence shown on DETAIL */
 
 void vTaskDelay(uint32_t ticks)
 {
@@ -535,6 +557,8 @@ static void reset_fakes_(void)
     s_ev_head = 0;
     s_ev_count = 0;
     s_running = false;
+    s_stop_fail = 0;
+    s_on_receive = NULL;
     memset(&s_hunt, 0, sizeof(s_hunt));
     memset(&s_stats, 0, sizeof(s_stats));
 }
@@ -659,10 +683,23 @@ static void test_layout_(void)
             CHECK(!same);
         }
     }
-    /* Header status text is dropped when it would overlap the title. */
+    /* Header status text is dropped when it would overlap the title, and
+     * drawn when it clears it. The header is inverted: background is lit. */
     poom_arduboy_clear();
     header_("GOOGLE TAG 192", "W149 99:59");
-    CHECK(!pixel_(100, 4) || pixel_(100, 4));   /* drawn without crashing */
+    bool plain = true;
+    for(int x = 88; x <= 125; ++x)
+        for(int y = 1; y <= 9; ++y) plain = plain && pixel_(x, y);
+    CHECK(plain);
+    poom_arduboy_clear();
+    header_("RING 2", "W149 99:59");
+    plain = true;
+    for(int x = 88; x <= 125; ++x)
+        for(int y = 1; y <= 9; ++y) plain = plain && pixel_(x, y);
+    CHECK(!plain);
+    /* Error words fit next to the longest mode title. */
+    for(uint8_t m = 0; m < LK_MODE_COUNT; ++m)
+        CHECK(2 + 6 * (int)strlen(s_modes[m].title) + 3 <= 125 - poom_arduboy_tiny_text_width("RADIO ERR"));
     free_ui_(ui);
 }
 
@@ -703,13 +740,26 @@ static void test_fx_frames_(void)
     st.hunt = true;
     st.hunt_cat = LK_CAT_AXON;
     st.prox = 0;
-    uint32_t next = 0;
-    fx_hunt_(&st, 10000U, &next);
-    CHECK(next == 12000U);
+    uint32_t beat_ms = 10000U;
+    uint32_t gap = 0U;
+    const int tones = s_tones;
+    fx_hunt_(&st, 10000U, &beat_ms, &gap);
+    CHECK(beat_ms == 10000U && gap == 2000U && s_tones == tones + 2);   /* lub-dub, next in 2 s */
+    fx_hunt_(&st, 11999U, &beat_ms, &gap);
+    CHECK(s_tones == tones + 2);
     st.prox = 1000;
-    next = 0;
-    fx_hunt_(&st, 10000U, &next);
-    CHECK(next == 10250U);
+    fx_hunt_(&st, 12000U, &beat_ms, &gap);
+    CHECK(beat_ms == 12000U && gap == 250U && s_tones == tones + 4);
+    /* Across the 49.7-day wrap of the millisecond clock. */
+    beat_ms = 0xFFFFFF00U;
+    gap = 400U;
+    fx_hunt_(&st, 0x000000A0U, &beat_ms, &gap);   /* 416 ms later */
+    CHECK(beat_ms == 0x000000A0U && gap == 250U);
+    /* Lost: no beat, the first one comes 400 ms after the target is back. */
+    st.hunt_lost = true;
+    const int lost_tones = s_tones;
+    fx_hunt_(&st, 20000U, &beat_ms, &gap);
+    CHECK(beat_ms == 20000U && gap == 400U && s_tones == lost_tones);
     s_fx_strip_ok = false;
 }
 
@@ -736,7 +786,7 @@ static void test_rows_and_alerts_(void)
     /* Selection follows its category when rows are rebuilt. */
     ui->live_sel = 1;   /* AXON */
     fake_device_(LK_CAT_ALPR, LK_CONF_MEDIUM, LK_TR_WIFI, 6, -77, NULL, 100, "ALPR vendor");
-    ui->next_poll_ms = 0;
+    ui->poll.force = true;
     poll_(ui, now_ms_());
     CHECK(ui->rows[ui->live_sel] == LK_CAT_AXON);
 
@@ -763,13 +813,14 @@ static void test_rows_and_alerts_(void)
     fake_event_(LK_CAT_FLOCK, -60, NULL);
     events_(ui, now + 2U * LK_ALERT_GAP_MS + 6000U);
     CHECK(fx_pop_() == LK_CAT_FLOCK);                /* FLOCK cooldown is 5 s */
-    CHECK(ui->flash_until[LK_CAT_FLOCK] > now);
+    CHECK((ui->flash_mask & LK_CAT_BIT(LK_CAT_FLOCK)) != 0U &&
+          ui->flash_ms[LK_CAT_FLOCK] == now + 2U * LK_ALERT_GAP_MS + 6000U);
 
     /* Presence heartbeat only for FLOCK/ALPR/RAVEN/AXON/WATCH. */
     CHECK(s_fx.presence == LK_CAT_FLOCK);
     CHECK(s_fx.live_count >= 3U);
 
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     CHECK(!s_running && !ui->scanning && ui->screen == SCR_HUB);
     CHECK(s_fx.live_count == 0U && s_fx.presence == LK_CAT_NONE && !s_fx.scanning);
     free_ui_(ui);
@@ -784,10 +835,10 @@ static void test_presets_(void)
     CHECK(s_cfg.radios == LK_RADIOS_BLE && s_cfg.min_confidence == LK_CONF_MEDIUM);
     CHECK(s_cfg.category_mask == (LK_CAT_BIT(LK_CAT_AIRTAG) | LK_CAT_BIT(LK_CAT_SMARTTAG) |
                                   LK_CAT_BIT(LK_CAT_TILE) | LK_CAT_BIT(LK_CAT_GOOGLE)));
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     scan_start_(ui, 1);   /* FLOCK WATCH keeps the user's radios, counts weak matches */
     CHECK(s_cfg.radios == LK_RADIOS_WIFI && s_cfg.min_confidence == LK_CONF_WEAK);
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     /* An empty TARGETS list never starts a scan. */
     ui->prefs.mask = 0;
     const int starts = s_starts;
@@ -843,7 +894,7 @@ static void test_hunt_(void)
     events_(ui, now_ms_());
     CHECK(fx_pop_() == -1 && ui->pending_mask == 0U);
     hunt_end_(ui);
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     free_ui_(ui);
 }
 
@@ -896,6 +947,92 @@ static void push_click_(uint8_t button)
     if(s_sub_cb != NULL) s_sub_cb(&msg, s_sub_user);
 }
 
+/* ---- Key scripts for the real UI task ----------------------------------- */
+
+#define NO_KEY 0xFFU
+
+typedef struct
+{
+    uint32_t wait_ms;       /* idle time before this step */
+    uint8_t button;         /* clicked at this step, or NO_KEY */
+    void (*action)(void);   /* run at this step (optional) */
+} ui_step_t;
+
+static const ui_step_t *s_script;
+static size_t s_script_len;
+static size_t s_script_pos;
+static uint32_t s_script_idle;
+static int s_fx_budget;     /* receives the alert task may still make */
+
+static void script_hook_(QueueHandle_t q, TickType_t wait)
+{
+    if(q != NULL && q == s_fx_queue && s_fx_budget > 0 && --s_fx_budget == 0) s_fx_stop = true;
+    if(q == NULL || q != s_input_queue || wait == 0U || q->count != 0U || s_script_pos >= s_script_len) return;
+    const ui_step_t *st = &s_script[s_script_pos];
+    if(s_script_idle < st->wait_ms)
+    {
+        s_script_idle += (uint32_t)wait;   /* the fake clock moves on in xQueueReceive */
+        return;
+    }
+    s_script_idle = 0;
+    s_script_pos++;
+    if(st->action != NULL) st->action();
+    if(st->button != NO_KEY) push_click_(st->button);
+}
+
+/* Runs the UI task (opened with menu_lookout_show) until it exits. */
+static void run_script_(const ui_step_t *steps, size_t n)
+{
+    s_script = steps;
+    s_script_len = n;
+    s_script_pos = 0;
+    s_script_idle = 0;
+    s_on_receive = script_hook_;
+    CHECK(s_ui_fn != NULL);
+    if(s_ui_fn != NULL) s_ui_fn(s_ui_arg);
+    s_on_receive = NULL;
+    CHECK(s_script_pos == n);
+}
+
+/* The alert task runs a few frames: it plays what is queued and applies the
+ * VOLUME and LED BRIGHT levels, then stops (the host has no scheduler). */
+static void run_fx_(void)
+{
+    CHECK(s_fx_fn != NULL && s_fx_queue != NULL);
+    if(s_fx_fn == NULL) return;
+    s_fx_budget = 4;
+    s_fx_fn(NULL);
+    CHECK(s_fx_done);
+    CHECK(s_volume == 40U);   /* LOOKOUT's own buzzer level while it runs */
+}
+
+static void check_toast_up_(void)
+{
+    const lk_ui_t *ui = s_ui;
+    CHECK(ui != NULL && ui->screen == SCR_TARGETS && ui->toast_on && strcmp(ui->toast1, "NO TARGETS") == 0);
+    CHECK(pixel_(1, ROW_Y0 + 3 * ROW_STEP - 1));   /* the toast box's border */
+}
+
+/* 3 s later the toast has ended, and the still TARGETS screen was redrawn
+ * without it: what is shown equals a fresh draw. */
+static void check_toast_gone_(void)
+{
+    lk_ui_t *ui = s_ui;
+    CHECK(ui != NULL && !ui->toast_on);
+    if(ui == NULL) return;
+    static uint8_t shown[1024];
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    CHECK(!pixel_(1, ROW_Y0 + 3 * ROW_STEP - 1));
+    draw_(ui, now_ms_());
+    CHECK(memcmp(shown, poom_arduboy_get_buffer(), sizeof(shown)) == 0);
+}
+
+static void request_stop_(void)
+{
+    s_stop_fail = 1;    /* the first engine stop times out */
+    s_ui_stop = true;   /* what menu_lookout_stop() sets */
+}
+
 static void test_lifecycle_(void)
 {
     reset_fakes_();
@@ -903,41 +1040,131 @@ static void test_lifecycle_(void)
     s_unsubscribes = 0;
     s_rainbow_running = true;
     s_rainbow_restarts = 0;
+    s_volume = 100U;
     menu_lookout_show();
     CHECK(menu_lookout_is_active());
     CHECK(s_sub_cb != NULL && s_ui_fn != NULL);
     menu_lookout_show();   /* second open while active is ignored */
     CHECK(s_resume_count == 0);
 
-    /* Open LOOKOUT, mute from LIVE, stop, open SETTINGS, change volume, save, exit. */
-    push_click_(BUTTON_A);      /* START LOOKOUT */
-    push_click_(BUTTON_LEFT);   /* mute */
-    push_click_(BUTTON_B);      /* stop -> hub */
-    push_click_(BUTTON_UP);     /* wrap to SETTINGS */
-    push_click_(BUTTON_A);      /* open SETTINGS */
-    push_click_(BUTTON_B);      /* save */
-    push_click_(BUTTON_B);      /* exit */
+    uint8_t vol_row = 0;
+    for(uint8_t i = 0; i < SET_COUNT; ++i)
+        if(s_settings[i] == SET_VOLUME) vol_row = i;
+    /* Start LOOKOUT, mute, stop; SETTINGS: VOLUME 60 -> 40, the alert task
+     * applies it, save; TARGETS: clear all, save; LOOKOUT refuses to start
+     * and its toast clears on the still TARGETS screen; select all, save; exit. */
+    ui_step_t steps[64];
+    size_t n = 0;
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};       /* START LOOKOUT */
+    steps[n++] = (ui_step_t){0, BUTTON_LEFT, NULL};    /* mute */
+    steps[n++] = (ui_step_t){0, BUTTON_B, NULL};       /* stop -> hub */
+    steps[n++] = (ui_step_t){0, BUTTON_UP, NULL};      /* wrap to SETTINGS */
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};       /* open SETTINGS */
+    for(uint8_t i = 0; i < vol_row; ++i) steps[n++] = (ui_step_t){0, BUTTON_DOWN, NULL};
+    steps[n++] = (ui_step_t){0, BUTTON_LEFT, NULL};    /* VOLUME 60 -> 40 */
+    steps[n++] = (ui_step_t){0, NO_KEY, run_fx_};
+    steps[n++] = (ui_step_t){0, BUTTON_B, NULL};       /* save -> hub (SETTINGS row) */
+    steps[n++] = (ui_step_t){0, BUTTON_UP, NULL};      /* TARGETS row */
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};       /* open TARGETS */
+    steps[n++] = (ui_step_t){0, BUTTON_DOWN, NULL};    /* CLEAR ALL */
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};
+    steps[n++] = (ui_step_t){0, BUTTON_B, NULL};       /* save -> hub (TARGETS row) */
+    steps[n++] = (ui_step_t){0, BUTTON_DOWN, NULL};    /* SETTINGS row */
+    steps[n++] = (ui_step_t){0, BUTTON_DOWN, NULL};    /* wrap to LOOKOUT */
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};       /* nothing to scan for -> TARGETS */
+    steps[n++] = (ui_step_t){0, NO_KEY, check_toast_up_};
+    steps[n++] = (ui_step_t){3000, NO_KEY, check_toast_gone_};
+    steps[n++] = (ui_step_t){0, BUTTON_A, NULL};       /* SELECT ALL */
+    steps[n++] = (ui_step_t){0, BUTTON_B, NULL};       /* save -> hub */
+    steps[n++] = (ui_step_t){0, BUTTON_B, NULL};       /* exit */
     const int writes = s_nvs_writes;
-    s_ui_fn(s_ui_arg);          /* run the UI task until it exits */
+    const int starts = s_starts;
+    run_script_(steps, n);
     CHECK(!menu_lookout_is_active());
     CHECK(s_resume_count == 1);
     CHECK(s_unsubscribes == 1 && s_sub_cb == NULL);
-    CHECK(s_starts >= 1 && !s_running);
+    CHECK(s_starts == starts + 1 && !s_running);
     CHECK(!s_strip_inited);                 /* LEDs handed back */
     CHECK(s_rainbow_running && s_rainbow_restarts == 1);
     CHECK(s_volume == 100U);                /* buzzer volume restored for other apps */
-    CHECK(s_nvs_writes > writes);           /* mute persisted */
+    CHECK(s_nvs_writes > writes);
     lk_prefs_t p;
     prefs_load_(&p);
-    CHECK(p.sound == 0U);
+    CHECK(p.sound == 0U && p.volume == 40U && p.mask == LK_CAT_MASK_ALL);
     CHECK(s_input_queue == NULL && s_fx_queue == NULL);
+
+    /* A stop request while scanning waits for the radio engine, and retries
+     * a stop that timed out, before THREAT DETECT closes. */
+    const int stops = s_stops;
+    menu_lookout_show();
+    const ui_step_t req[] = {{0, BUTTON_A, NULL}, {0, NO_KEY, request_stop_}};
+    run_script_(req, sizeof(req) / sizeof(req[0]));
+    CHECK(!menu_lookout_is_active() && !s_running && s_stop_fail == 0 && s_stops == stops + 1);
+    CHECK(s_resume_count == 2);
 
     /* A failed task start releases everything and resumes the menu. */
     s_fail_task_create = true;
     menu_lookout_show();
     s_fail_task_create = false;
-    CHECK(!menu_lookout_is_active() && s_resume_count == 2 && s_sub_cb == NULL);
+    CHECK(!menu_lookout_is_active() && s_resume_count == 3 && s_sub_cb == NULL);
     s_nvs_len = 0;
+}
+
+/* menu_lookout_stop() reports whether the radios are free. */
+static void test_stop_hook_(void)
+{
+    reset_fakes_();
+    s_resume_count = 0;
+    CHECK(menu_lookout_stop());                  /* nothing open, nothing running */
+    s_running = true;                            /* an engine left by a stop that timed out */
+    s_stop_fail = 1;
+    CHECK(!menu_lookout_stop());                 /* still busy: the radios are not free */
+    CHECK(menu_lookout_stop() && !s_running);    /* a later call finishes the stop */
+
+    menu_lookout_show();
+    CHECK(menu_lookout_is_active());
+    CHECK(!menu_lookout_stop());                 /* its task did not get to run: not closed */
+    s_ui_fn(s_ui_arg);                           /* it sees the request and closes */
+    CHECK(!menu_lookout_is_active() && s_resume_count == 1);
+    CHECK(menu_lookout_stop());
+    s_nvs_len = 0;
+}
+
+/* The radio engine does not stop in time: THREAT DETECT stays in the scan
+ * and says so; B (or the next start) finishes the stop. */
+static void test_stop_busy_(void)
+{
+    reset_fakes_();
+    lk_ui_t *ui = new_ui_();
+    scan_start_(ui, 0);
+    s_stop_fail = 1;
+    CHECK(!scan_stop_(ui));
+    CHECK(ui->scanning && s_running && ui->screen == SCR_LIVE && ui->toast_on && strcmp(ui->toast1, "RADIO BUSY") == 0);
+    CHECK(key_(ui, BUTTON_B));
+    CHECK(!ui->scanning && !s_running && ui->screen == SCR_HUB);
+
+    /* During a hunt: the hunt ends, the scan stays. */
+    scan_start_(ui, 0);
+    hunt_begin_(ui, true, NULL, LK_CAT_AXON);
+    CHECK(ui->screen == SCR_HUNT && s_fx.hunt);
+    s_stop_fail = 1;
+    CHECK(!scan_stop_(ui));
+    CHECK(ui->scanning && !ui->hunt.active && !s_fx.hunt && ui->screen == SCR_LIVE);
+    CHECK(scan_stop_(ui));
+
+    /* A start that finds an engine left running stops it first ... */
+    s_running = true;
+    const int starts = s_starts;
+    scan_start_(ui, 0);
+    CHECK(ui->scanning && s_starts == starts + 1);
+    CHECK(scan_stop_(ui));
+    /* ... and starts nothing while it still cannot stop. */
+    s_running = true;
+    s_stop_fail = 1;
+    scan_start_(ui, 0);
+    CHECK(!ui->scanning && s_starts == starts + 1 && ui->screen == SCR_HUB && strcmp(ui->toast1, "RADIO BUSY") == 0);
+    s_running = false;
+    free_ui_(ui);
 }
 
 static void test_screens_(void)
@@ -955,10 +1182,18 @@ static void test_screens_(void)
     s_stats.ble_adverts = 1834;
     s_stats.wifi_frames = 5210;
     s_stats.rules_loaded = 3;
-    ui->next_poll_ms = 0;
+    ui->poll.force = true;
     poll_(ui, now_ms_());
     ui->anim = 5;
     dump_screen_(ui, "01_live_listening");
+    /* A radio that keeps failing and a bad watch-list line are shown. */
+    s_stats.ble_error = ESP_FAIL;
+    s_stats.rules_bad_line = 7;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    dump_screen_(ui, "01b_live_ble_error");
+    s_stats.ble_error = ESP_OK;
+    s_stats.rules_bad_line = 0;
 
     fake_device_(LK_CAT_FLOCK, LK_CONF_STRONG, LK_TR_WIFI, 3, -61, "Penguin-1234", 500,
                  "Flock OUI + wildcard probe IE fingerprint; spoofable");
@@ -976,7 +1211,7 @@ static void test_screens_(void)
     s_stats.phase = LK_PHASE_WIFI;
     s_stats.channel = 149;
     s_stats.elapsed_ms = 754000;
-    ui->next_poll_ms = 0;
+    ui->poll.force = true;
     poll_(ui, now_ms_());
     ui->live_sel = 1;
     dump_screen_(ui, "02_live_rows");
@@ -985,9 +1220,9 @@ static void test_screens_(void)
     fake_event_(LK_CAT_GLASSES, -66, "RB Meta 03");
     ui->any_alert = false;
     events_(ui, now_ms_());
-    ui->flash_until[LK_CAT_GLASSES] = 0;
+    ui->flash_mask &= ~LK_CAT_BIT(LK_CAT_GLASSES);
     dump_screen_(ui, "03_live_alert_toast");
-    ui->toast_until = 0;
+    ui->toast_on = false;
 
     /* AIRTAG list */
     ui->live_sel = 5;
@@ -1074,7 +1309,7 @@ static void test_screens_(void)
     s_dev_count--;
     key_(ui, BUTTON_B);
 
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     ui->screen = SCR_TARGETS;
     ui->tgt_sel = 4;
     dump_screen_(ui, "10_targets");
@@ -1135,6 +1370,15 @@ static void test_text_fit_(void)
     CHECK(strcmp(small, "ABC") == 0);
     tiny_fit_("A + B", small, sizeof(small));
     CHECK(strcmp(small, "A A") == 0);   /* truncates inside a replacement, never overflows */
+    /* A phrase ends with one '.', with no space before it. */
+    tiny_fit_("Pager?! maybe", out, sizeof(out));
+    CHECK(strcmp(out, "PAGER. MAYBE") == 0);
+    tiny_fit_("End. ; next", out, sizeof(out));
+    CHECK(strcmp(out, "END. NEXT") == 0);
+    tiny_fit_("word ; next", out, sizeof(out));
+    CHECK(strcmp(out, "WORD. NEXT") == 0);
+    tiny_fit_("; lead", out, sizeof(out));
+    CHECK(strcmp(out, "LEAD") == 0);
 
     /* Type titles and the TARGETS hints read cleanly on one tiny line. */
     for(uint8_t c = 0; c < LK_CAT_COUNT; ++c)
@@ -1197,9 +1441,26 @@ static void test_text_fit_(void)
         CHECK(lines >= 1U && lines <= 2U);
         CHECK(strlen(fit) + 1U < sizeof(fit));
         CHECK(tiny_ok_(fit));
+        CHECK(strstr(fit, "..") == NULL);
         ++found;
     }
     CHECK(found >= 50);
+
+    /* So does every vendor text from tools/lookout/vendor_prefixes.csv,
+     * which the DETAIL screen shows for a vendor-prefix match. */
+    const size_t texts = sizeof(s_lk_vendor_evidence) / sizeof(s_lk_vendor_evidence[0]);
+    CHECK(texts >= 10U);
+    for(size_t i = 0; i < texts; ++i)
+    {
+        char fit[72];
+        tiny_fit_(s_lk_vendor_evidence[i], fit, sizeof(fit));
+        const uint8_t lines = tiny_wrap_(-100, fit, 0U);
+        if(lines < 1U || lines > 2U) fprintf(stderr, "vendor text needs %u lines: %s\n", (unsigned)lines, s_lk_vendor_evidence[i]);
+        CHECK(lines >= 1U && lines <= 2U);
+        CHECK(strlen(fit) + 1U < sizeof(fit) && tiny_ok_(fit) && strstr(fit, "..") == NULL);
+    }
+    for(size_t i = 0; i < sizeof(s_lk_vendor_prefixes) / sizeof(s_lk_vendor_prefixes[0]); ++i)
+        CHECK(s_lk_vendor_prefixes[i].evidence < texts && s_lk_vendor_prefixes[i].category < LK_CAT_COUNT);
 }
 
 static void snapshot_(uint8_t out[1024])
@@ -1225,12 +1486,12 @@ static void test_toast_rows_(void)
     fake_device_(LK_CAT_RING, LK_CONF_MEDIUM, LK_TR_WIFI, 3, -71, "Ring-4C20", 2000, "Ring");
     fake_device_(LK_CAT_DRONE, LK_CONF_STRONG, LK_TR_WIFI, 4, -83, NULL, 4000, "Drone");
     fake_device_(LK_CAT_TILE, LK_CONF_MEDIUM, LK_TR_BLE, 5, -77, NULL, 4000, "Tile");
-    ui->next_poll_ms = 0;
+    ui->poll.force = true;
     poll_(ui, now_ms_());
     const uint32_t now = now_ms_();
     uint8_t plain[1024];
     uint8_t toasted[1024];
-    ui->toast_until = 0;
+    ui->toast_on = false;
     draw_(ui, now);
     snapshot_(plain);
     toast_(ui, "NEW FLOCK", "PENGUIN-1234  -61DBM");
@@ -1244,7 +1505,7 @@ static void test_toast_rows_(void)
     snapshot_(toasted);
     CHECK(rows_equal_(plain, toasted, 0, FOOTER_Y - 12));
     CHECK(rows_equal_(plain, toasted, FOOTER_Y, 63));
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
     free_ui_(ui);
 }
 
@@ -1257,17 +1518,17 @@ static void test_detail_gone_(void)
     ui->detail = s_dev[0];
     ui->detail_found = true;
     ui->screen = SCR_DETAIL;
-    ui->next_detail_ms = 0;
+    ui->detail_poll.force = true;
     s_table_busy = true;
     poll_(ui, now_ms_());
     CHECK(ui->detail_found);                  /* a busy table never reads as GONE */
     s_table_busy = false;
     s_dev[0].rssi = -58;
-    ui->next_detail_ms = 0;
+    ui->detail_poll.force = true;
     poll_(ui, now_ms_());
     CHECK(ui->detail_found && ui->detail.rssi == -58);
     s_dev_count = 0;                          /* evicted from the table */
-    ui->next_detail_ms = 0;
+    ui->detail_poll.force = true;
     poll_(ui, now_ms_());
     CHECK(!ui->detail_found && strcmp(ui->detail.name, "Ring-1") == 0);
 
@@ -1295,7 +1556,278 @@ static void test_detail_gone_(void)
     age_text_(7300000U, ago, sizeof(ago));
     CHECK(strcmp(ago, "2H") == 0);
     dump_screen_(ui, "06b_detail_gone_ble");
-    scan_stop_(ui);
+    CHECK(scan_stop_(ui));
+    free_ui_(ui);
+}
+
+static bool region_equal_(const uint8_t *a, const uint8_t *b, int x0, int x1, int y0, int y1)
+{
+    for(int y = y0; y <= y1; ++y)
+        for(int x = x0; x <= x1; ++x)
+            if(((a[(y / 8) * 128 + x] >> (y % 8)) & 1U) != ((b[(y / 8) * 128 + x] >> (y % 8)) & 1U)) return false;
+    return true;
+}
+
+/* Radio and SD log errors, and a bad watch-list line, reach the screen. */
+static void test_status_(void)
+{
+    lk_stats_t st;
+    char out[16];
+    memset(&st, 0, sizeof(st));
+    st.phase = LK_PHASE_WIFI;
+    st.channel = 6;
+    st.elapsed_ms = 83000;
+    phase_text_(&st, out, sizeof(out));
+    CHECK(strcmp(out, "W6 1:23") == 0);
+    st.log_failed = true;
+    phase_text_(&st, out, sizeof(out));
+    CHECK(strcmp(out, "LOG ERR") == 0);
+    st.wifi_error = ESP_FAIL;
+    phase_text_(&st, out, sizeof(out));
+    CHECK(strcmp(out, "WIFI ERR") == 0);
+    st.ble_error = ESP_ERR_NO_MEM;
+    phase_text_(&st, out, sizeof(out));
+    CHECK(strcmp(out, "RADIO ERR") == 0);
+    st.wifi_error = ESP_OK;
+    phase_text_(&st, out, sizeof(out));
+    CHECK(strcmp(out, "BLE ERR") == 0);
+
+    static uint8_t shown[1024];
+    reset_fakes_();
+    lk_ui_t *ui = new_ui_();
+    scan_start_(ui, 0);
+    fake_device_(LK_CAT_FLOCK, LK_CONF_STRONG, LK_TR_WIFI, 1, -61, "Penguin-1234", 500, "Flock");
+    s_stats.phase = LK_PHASE_WIFI;
+    s_stats.channel = 11;
+    s_stats.ble_error = ESP_FAIL;      /* BLE keeps failing while Wi-Fi finds things */
+    ui->poll.force = true;
+    ui->redraw = false;
+    poll_(ui, now_ms_());
+    CHECK(ui->redraw && ui->row_count == 1U);
+    draw_(ui, now_ms_());
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    poom_arduboy_clear();
+    header_(mode_title_(ui), "BLE ERR");
+    CHECK(rows_equal_(shown, poom_arduboy_get_buffer(), 0, HEADER_H - 1));   /* on the list, not only the radar */
+    dump_screen_(ui, "02b_live_rows_ble_error");
+
+    /* The SD log stops: one toast per scan, then LOG ERR in the header. */
+    s_stats.ble_error = ESP_OK;
+    s_stats.log_failed = true;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    CHECK(ui->toast_on && strcmp(ui->toast1, "SD LOG STOPPED") == 0 && tiny_ok_(ui->toast2));
+    ui->toast_on = false;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    CHECK(!ui->toast_on);
+    draw_(ui, now_ms_());
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    poom_arduboy_clear();
+    header_(mode_title_(ui), "LOG ERR");
+    CHECK(rows_equal_(shown, poom_arduboy_get_buffer(), 0, HEADER_H - 1));
+    s_stats.log_failed = false;
+
+    /* The radar names the first skipped targets.csv line. */
+    s_dev_count = 0;
+    s_stats.rules_bad_line = 12;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    CHECK(ui->row_count == 0U);
+    draw_(ui, now_ms_());
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    poom_arduboy_clear();
+    tiny_right_(123, 36, "BAD L12");
+    CHECK(region_equal_(shown, poom_arduboy_get_buffer(), 82, 127, 34, 41));
+    s_stats.rules_bad_line = 0;
+
+    /* A hunt whose radio fails says so instead of waiting quietly. */
+    hunt_begin_(ui, true, NULL, LK_CAT_FLOCK);   /* the fake engine hunts on BLE */
+    s_stats.ble_error = ESP_FAIL;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    draw_(ui, now_ms_());
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    poom_arduboy_clear();
+    header_("HUNT FLOCK", "BLE ERR");
+    CHECK(rows_equal_(shown, poom_arduboy_get_buffer(), 0, HEADER_H - 1));
+    poom_arduboy_clear();
+    tiny_center_(47, "RADIO FAILED  RETRYING");
+    CHECK(rows_equal_(shown, poom_arduboy_get_buffer(), 46, 52));
+    dump_screen_(ui, "07b_hunt_radio_error");
+    s_stats.ble_error = ESP_OK;
+    hunt_end_(ui);
+    CHECK(scan_stop_(ui));
+
+    /* A new scan warns about the log again. */
+    scan_start_(ui, 0);
+    s_stats.log_failed = true;
+    ui->poll.force = true;
+    poll_(ui, now_ms_());
+    CHECK(ui->toast_on && strcmp(ui->toast1, "SD LOG STOPPED") == 0);
+    s_stats.log_failed = false;
+    CHECK(scan_stop_(ui));
+    free_ui_(ui);
+}
+
+/* Is the LIVE row at screen row `r` drawn with the selection bar? */
+static bool row_barred_(int r)
+{
+    return pixel_(0, ROW_Y0 + r * ROW_STEP);
+}
+
+/* Move the fake clock to the next moment a flashing row shows its bar. */
+static void to_blink_on_(void)
+{
+    const uint32_t t = now_ms_();
+    g_fake_us += (int64_t)(400U - (t % 400U)) * 1000LL;
+}
+
+/* Polls, lists, details and row flashes keep working at any uptime. */
+static void test_long_uptime_ui_(void)
+{
+    const int64_t saved = g_fake_us;
+    const int64_t starts[3] = {(1LL << 31) + 5000LL, (1LL << 31) - 300LL, (1LL << 32) - 300LL};
+    for(int k = 0; k < 3; ++k)
+    {
+        g_fake_us = starts[k] * 1000LL;
+        reset_fakes_();
+        lk_ui_t *ui = new_ui_();
+        scan_start_(ui, 0);
+        fake_device_(LK_CAT_FLOCK, LK_CONF_STRONG, LK_TR_WIFI, 1, -60, "Penguin-1", 100, "Flock");
+        poll_(ui, now_ms_());
+        CHECK(ui->counts[LK_CAT_FLOCK] == 1U && ui->row_count == 1U);   /* the first poll comes at once */
+        fake_device_(LK_CAT_AXON, LK_CONF_STRONG, LK_TR_BLE, 2, -60, "AB3-7781", 100, "Axon");
+        g_fake_us += (int64_t)(LK_POLL_MS + 10U) * 1000LL;
+        poll_(ui, now_ms_());
+        CHECK(ui->counts[LK_CAT_AXON] == 1U && ui->row_count == 2U);
+        /* No row flashes before a device is announced. */
+        ui->live_sel = 1;
+        to_blink_on_();
+        draw_(ui, now_ms_());
+        CHECK(!row_barred_(0) && row_barred_(1));
+        /* A new FLOCK device: the row flashes, then stops for good. */
+        fake_event_(LK_CAT_FLOCK, -60, "Penguin-2");
+        poll_(ui, now_ms_());
+        to_blink_on_();
+        draw_(ui, now_ms_());
+        CHECK(row_barred_(0));
+        g_fake_us += (int64_t)(LK_FLASH_MS + 10U) * 1000LL;
+        poll_(ui, now_ms_());
+        CHECK(ui->flash_mask == 0U);
+        g_fake_us += (1LL << 31) * 1000LL;   /* 24.9 days later, still quiet */
+        poll_(ui, now_ms_());
+        to_blink_on_();
+        draw_(ui, now_ms_());
+        CHECK(!row_barred_(0));
+        /* The device list and the detail screen refresh. */
+        ui->live_sel = 0;
+        CHECK(key_(ui, BUTTON_A));
+        CHECK(ui->screen == SCR_CATEGORY && ui->cat == LK_CAT_FLOCK && ui->list_count == 1);
+        fake_device_(LK_CAT_FLOCK, LK_CONF_STRONG, LK_TR_BLE, 3, -70, NULL, 100, "Flock");
+        g_fake_us += (int64_t)(LK_LIST_POLL_MS + 10U) * 1000LL;
+        poll_(ui, now_ms_());
+        CHECK(ui->list_count == 2);
+        CHECK(key_(ui, BUTTON_A));
+        CHECK(ui->screen == SCR_DETAIL);
+        for(int i = 0; i < s_dev_count; ++i)
+            if(s_dev[i].addr[5] == ui->detail.addr[5]) s_dev[i].rssi = -41;
+        g_fake_us += (int64_t)(LK_DETAIL_POLL_MS + 10U) * 1000LL;
+        poll_(ui, now_ms_());
+        CHECK(ui->detail.rssi == -41);
+        CHECK(scan_stop_(ui));
+        free_ui_(ui);
+    }
+    g_fake_us = saved;
+}
+
+/* TARGETS and SETTINGS by key, the empty list, and the hunt's keys. */
+static void test_keys_(void)
+{
+    reset_fakes_();
+    lk_ui_t *ui = new_ui_();
+    ui->screen = SCR_TARGETS;
+    CHECK(key_(ui, BUTTON_DOWN) && key_(ui, BUTTON_DOWN) && ui->tgt_sel == 2U);
+    CHECK(key_(ui, BUTTON_A) && (ui->prefs.mask & LK_CAT_BIT(0)) == 0U && ui->prefs_dirty);
+    CHECK(key_(ui, BUTTON_RIGHT) && (ui->prefs.mask & LK_CAT_BIT(0)) != 0U);
+    CHECK(key_(ui, BUTTON_LEFT) && (ui->prefs.mask & LK_CAT_BIT(0)) == 0U);
+    CHECK(key_(ui, BUTTON_UP) && key_(ui, BUTTON_A) && ui->prefs.mask == 0U);           /* CLEAR ALL */
+    CHECK(key_(ui, BUTTON_UP) && key_(ui, BUTTON_A) && ui->prefs.mask == LK_CAT_MASK_ALL); /* SELECT ALL */
+    CHECK(key_(ui, BUTTON_UP) && ui->tgt_sel == (uint8_t)(LK_CAT_COUNT + 1U));          /* wraps */
+    CHECK(key_(ui, BUTTON_A) && (ui->prefs.mask & LK_CAT_BIT(LK_CAT_COUNT - 1U)) == 0U);
+    int writes = s_nvs_writes;
+    CHECK(key_(ui, BUTTON_B) && ui->screen == SCR_HUB && s_nvs_writes == writes + 1 && !ui->prefs_dirty);
+    lk_prefs_t p;
+    prefs_load_(&p);
+    CHECK(p.mask == (LK_CAT_MASK_ALL & ~LK_CAT_BIT(LK_CAT_COUNT - 1U)));
+
+    ui->screen = SCR_SETTINGS;
+    uint8_t vol_row = 0;
+    for(uint8_t i = 0; i < SET_COUNT; ++i)
+        if(s_settings[i] == SET_VOLUME) vol_row = i;
+    for(uint8_t i = 0; i < vol_row; ++i) CHECK(key_(ui, BUTTON_DOWN));
+    const uint8_t vol = ui->prefs.volume;
+    CHECK(key_(ui, BUTTON_RIGHT) && ui->prefs.volume == step_pct_(vol, 1));
+    CHECK(key_(ui, BUTTON_LEFT) && ui->prefs.volume == vol);
+    CHECK(key_(ui, BUTTON_A) && ui->prefs.volume == step_pct_(vol, 1) && s_fx.volume == ui->prefs.volume);
+    writes = s_nvs_writes;
+    CHECK(key_(ui, BUTTON_B) && ui->screen == SCR_HUB && s_nvs_writes == writes + 1);
+    prefs_load_(&p);
+    CHECK(p.volume == step_pct_(vol, 1));
+    s_nvs_len = 0;
+
+    /* A type with nothing listed says so. */
+    scan_start_(ui, 0);
+    ui->screen = SCR_CATEGORY;
+    ui->cat = LK_CAT_TILE;
+    ui->list_count = 0;
+    static uint8_t shown[1024];
+    draw_(ui, now_ms_());
+    memcpy(shown, poom_arduboy_get_buffer(), sizeof(shown));
+    poom_arduboy_clear();
+    text_center_(28, "NOTHING HERE YET");
+    CHECK(rows_equal_(shown, poom_arduboy_get_buffer(), HEADER_H + 1, FOOTER_Y - 2));
+    ui->screen = SCR_LIVE;
+
+    /* HUNT: A resets the peak, LEFT mutes, B goes back. */
+    hunt_begin_(ui, true, NULL, LK_CAT_AXON);
+    ui->hunt.have_peak = true;
+    ui->hunt.peak = -40;
+    CHECK(key_(ui, BUTTON_A) && !ui->hunt.have_peak && strcmp(ui->toast1, "PEAK RESET") == 0);
+    const uint8_t sound = ui->prefs.sound;
+    CHECK(key_(ui, BUTTON_LEFT) && ui->prefs.sound != sound && s_fx.sound == (ui->prefs.sound != 0U));
+    CHECK(key_(ui, BUTTON_B) && ui->screen == SCR_LIVE && !ui->hunt.active);
+    CHECK(scan_stop_(ui));
+    free_ui_(ui);
+}
+
+/* A type hunt that moves to another member starts its readings afresh. */
+static void test_hunt_handover_(void)
+{
+    reset_fakes_();
+    lk_ui_t *ui = new_ui_();
+    scan_start_(ui, 0);
+    hunt_begin_(ui, true, NULL, LK_CAT_AIRTAG);
+    const uint8_t a[6] = {0x58, 0x8E, 0x81, 0x4C, 0x20, 0x31};
+    const uint8_t b[6] = {0x58, 0x8E, 0x81, 0x4C, 0x20, 0x32};
+    memcpy(s_hunt.addr, a, 6);
+    s_hunt.have_sample = true;
+    s_hunt.age_ms = 100;
+    for(int i = 0; i < 14; ++i)
+    {
+        s_hunt.rssi = (int8_t)(-84 + 3 * i);   /* walking toward A: -84 .. -45 */
+        s_hunt.samples++;
+        g_fake_us += 100000;
+        hunt_poll_(ui, now_ms_());
+    }
+    CHECK(ui->hunt.have_peak && ui->hunt.peak >= -52 && ui->hunt.trend == 1);
+    memcpy(s_hunt.addr, b, 6);                  /* A went quiet; B, far away, takes over */
+    s_hunt.rssi = -85;
+    s_hunt.samples++;
+    hunt_poll_(ui, now_ms_());
+    CHECK(ui->hunt.peak == -85 && ui->hunt.trend == 0 && ui->hunt.ema_x10 == -850);
+    hunt_end_(ui);
+    CHECK(scan_stop_(ui));
     free_ui_(ui);
 }
 
@@ -1314,6 +1846,12 @@ int main(int argc, char **argv)
     test_text_fit_();
     test_toast_rows_();
     test_detail_gone_();
+    test_status_();
+    test_long_uptime_ui_();
+    test_keys_();
+    test_hunt_handover_();
+    test_stop_busy_();
+    test_stop_hook_();
     test_lifecycle_();
     printf("LOOKOUT UI host test: %d checks, %d failures\n", s_checks, s_failures);
     return s_failures == 0 ? 0 : 1;

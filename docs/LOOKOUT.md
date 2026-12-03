@@ -40,18 +40,20 @@ as AirTags.
 | Screen | What it shows | Buttons |
 |---|---|---|
 | Hub | modes, TARGETS, SETTINGS; a hint line for the selected item | UP/DOWN pick, A or RIGHT start/open, B back to BEAST |
-| Listening | radar, BLE advertisements and Wi-Fi frames heard, `SD n` when the SD watch list added rules, `BLE ERR` / `WIFI ERR` if a radio failed | LEFT mute/unmute, B stop |
-| Live list | one row per type heard: icon, label, device count and a dot (filled = heard in the last 15 s); highest priority first; a new type's row flashes | UP/DOWN pick, A device list, RIGHT hunt the strongest of that type, LEFT mute, B stop |
+| Listening | radar, BLE advertisements and Wi-Fi frames heard, `SD n` when the SD watch list added rules, `BAD Ln` for the first watch-list line it skipped, `BLE ERR` / `WIFI ERR` if a radio failed | LEFT mute/unmute, B stop |
+| Live list | one row per type heard: icon, label, device count and a dot (filled = heard in the last 15 s); highest priority first; a row flashes when a new device of that type is found | UP/DOWN pick, A device list, RIGHT hunt the strongest of that type, LEFT mute, B stop |
 | Device list | the type's devices (live first, then best signal): name or address, RSSI, B (BLE) or W (Wi-Fi), live dot | UP/DOWN pick, A details, RIGHT hunt this device, B back |
-| Details | name, full address, radio, channel, RSSI and best RSSI, public/random BLE address, how long ago it was heard, hits, the match grade and the evidence; `GONE` once the device left the table | A or RIGHT hunt, B back |
+| Details | name, full address, radio, channel, RSSI and best RSSI, public/random BLE address, how long ago it was heard, hits, the match grade and the evidence (for an address-prefix match, the vendor); `GONE` once the device left the table | A or RIGHT hunt, B back |
 | Hunt | see Fox hunt below | A reset peak, LEFT mute, B back |
 | TARGETS | SELECT ALL, CLEAR ALL and a box per type, with its description | A/LEFT/RIGHT toggle, B save and back |
 | SETTINGS | see Settings below | A/RIGHT next value, LEFT previous, B save and back |
 
 The header shows the radio phase and the scan time: `BLE 1:05` while BLE
-listens, `W149 1:05` while Wi-Fi listens on channel 149. Held UP/DOWN scrolls.
-A new detection shows a toast such as `NEW FLOCK / PENGUIN-1234 -61DBM` over the
-lower rows only, so the top rows and the button bar stay readable.
+listens, `W149 1:05` while Wi-Fi listens on channel 149. While a radio keeps
+failing to start it shows `BLE ERR`, `WIFI ERR` or `RADIO ERR` (both) instead,
+and `LOG ERR` once the SD log has stopped. Held UP/DOWN scrolls. A new detection
+shows a toast such as `NEW FLOCK / PENGUIN-1234 -61DBM` over the lower rows
+only, so the top rows and the button bar stay readable.
 
 ## Device types
 
@@ -113,10 +115,12 @@ device list, or A in details, hunts **that device**.
 
 - Only the target's radio runs: BLE scans continuously for a BLE target. For a
   Wi-Fi device the radio locks to its channel and follows it if it is heard on
-  another one; a Wi-Fi type hunt hops only the channels where that type was
-  heard. After 12 s without a sample, a Wi-Fi hunt sweeps every channel again
-  until the target is heard. A type hunt runs on the radio of the type's
-  strongest recent device.
+  another one. A Wi-Fi type hunt hops the channels where devices of that type
+  were heard, plus the channel of the device it follows; the list is rebuilt
+  every 2 s, and every 4th hop visits the next channel of the full list, so a
+  member on another channel is found too. After 12 s without a sample, a Wi-Fi
+  hunt sweeps every channel again until the target is heard. A type hunt runs on
+  the radio of the type's strongest recent device.
 - A type hunt follows the strongest member graded like the list. Another member
   takes over only when it is at least 4 dB stronger, or when the current one has
   been quiet for 1.5 s, so the target does not flap between similar devices.
@@ -125,10 +129,14 @@ device list, or A in details, hunts **that device**.
   the bar show how close you are on a scale suited to the radio (BLE -90 to
   -45 dBm, Wi-Fi -85 to -40 dBm). The arrow shows the trend, PEAK the best
   reading (A resets it), and `LIVE` or `3S AGO` the age of the last sample.
+- When a type hunt moves to another device, the smoothed RSSI, PEAK and the
+  trend arrow start over, because readings of two devices do not compare.
 - The LEDs fill up in the type's color as you get closer and a lub-dub
   heartbeat speeds up from every 2 s to every 250 ms. After 6 s (BLE) or 9 s
   (Wi-Fi) without a sample the screen shows LOST with a falling tone; a rising
-  tone plays when the target is found and whenever it comes back.
+  tone plays when the target is found and whenever it comes back. If the hunt's
+  radio cannot start, the screen says `RADIO FAILED  RETRYING` and the header
+  names the radio.
 
 New-device alerts stay quiet during a hunt, so the hunt has the LEDs and buzzer
 to itself. B returns to the screen the hunt started from.
@@ -160,11 +168,26 @@ the other starts. In the Wi-Fi window it hops every 220 ms through channels 1 to
 13 with extra visits to 1, 6 and 11, plus 36, 40, 44, 48, 149, 153, 157, 161 and
 165 when 5 GHz is on. If a radio fails to start, its window goes to the other
 radio and it is tried again on its next turn (every 3 s when it is the only radio
-selected); the listening screen shows `BLE ERR` or `WIFI ERR` until it starts.
+selected); the header and the listening screen show `BLE ERR` or `WIFI ERR`
+until it starts.
+
+A Wi-Fi device's channel is the one its beacon announces when that is within 4
+channels of the channel LOOKOUT was tuned to (neighbouring 2.4 GHz channels
+overlap, so a beacon is often heard next door), otherwise the tuned channel.
 
 The device table holds 192 devices. When it is full, the device to make room is
-picked by lowest priority first, then by the longest silence. A device list
-shows the best 48 devices of a type.
+picked by lowest priority first, then by the longest silence; a new device that
+ranks below every device in a full table is not tracked. A device list shows
+the best 48 devices of a type.
+
+Every timer counts time since an event, so LOOKOUT keeps working after any
+uptime, including past 24.8 days and across the 49.7-day wrap of the
+millisecond clock.
+
+Stopping (B, leaving THREAT DETECT, or a CLI radio command) waits up to 8 s
+for the radios to come down. If they have not, THREAT DETECT stays in the scan
+and shows `RADIO BUSY`; B tries again, and the next start finishes the job. A
+CLI radio command is refused until LOOKOUT has let go of the radios.
 
 ## SD card
 
@@ -188,12 +211,21 @@ per line, `kind,value,category[,label]`:
 DRONE AIRTAG SMARTTAG TILE GOOGLE FLIPPER HACKTOOL SKIMMER IBEACON WATCH`. The
 optional label is shown as the evidence (the value is used when it is left
 out); labels and name/SSID texts hold up to 23 characters and no commas. Up to
-64 rules and 127 characters per line; `#` starts a comment and the
-`kind,value,...` header line is skipped. The first rule that matches makes the
-device a MEDIUM match of its category, replacing a built-in WEAK or MEDIUM
-match; a built-in STRONG match always wins. A bad line is skipped and the rest
-still load. The shipped file has only commented-out examples, so it changes
-nothing until you enable a line.
+64 rules and 127 characters per line, and only the first 16 KB of the file is
+read. A line whose first character is `#` or `;` is a comment; a comment cannot
+follow a rule on the same line. The `kind,value,...` header line is skipped and
+a UTF-8 byte-order mark (Excel's "CSV UTF-8") is fine. Names and SSIDs are
+compared after every character outside printable ASCII has become `?`, in the
+rule and in what was received alike, so a rule copied from a name with accents
+or emoji still matches it. `company` and `uuid16` rules see every company ID
+and 16-bit service UUID of the advertisement and the scan response.
+
+The first rule that matches makes the device a MEDIUM match of its category,
+replacing a built-in WEAK or MEDIUM match; a built-in STRONG match always wins.
+A bad line is skipped and the rest still load; the listening screen shows
+`SD n` for the rules loaded and `BAD Ln` for the first line skipped. The shipped
+file has only commented-out examples, so it changes nothing until you enable a
+line.
 
 **Log, `/lookout/lookout_log.csv`.** With SD LOG on, every new detection
 (a new device, or a device that moved to another type) appends one row:
@@ -202,9 +234,15 @@ nothing until you enable a line.
 uptime_ms,session_ms,radio,address,category,confidence,rssi,channel,name,evidence
 ```
 
-The header is written once, when the file is new. Names and evidence are
-quoted CSV fields. If a write fails, logging stops for that scan and scanning
-carries on.
+The header is written once, when the file is new or empty. Rows are committed
+to the card about once a second, so a power cut or a pulled card loses at most
+the last second. Names and evidence are quoted CSV fields; one that starts with
+`=`, `+`, `-` or `@` gets a leading `'` so a spreadsheet shows it as text
+instead of running it as a formula. For a Remote ID drone the name is its Basic
+ID (UTM and session IDs as 40 hex digits; the details screen shows the first
+21 characters). If the card cannot be mounted, or a write or commit fails, logging
+stops for that scan: a toast says `SD LOG STOPPED`, the header shows `LOG ERR`,
+and scanning carries on.
 
 ## Limits
 
@@ -229,16 +267,31 @@ licensed sources; nothing GPL is included.
   `firmware/include/detection.h`, `axon.h` and `vendor_prefixes.h` at commit
   `b80165509e2d4b89e09aa2738bf224e118e80819`, MIT, Copyright (c) 2026
   Valleytech Custom Solutions; `tools/lookout/vendor_prefixes.csv` holds the
-  same vendor prefixes. Dragon Detector's first commit (`c4cc6e9`) was GPL-3.0
-  and is not used; the repository was MIT from `28425db` through the ported
-  commit.
-- **Same rule set as Quartermaster.** The Recon classifier of
+  same vendor prefixes with Dragon Detector's evidence texts. Dragon Detector's
+  first four commits (`c4cc6e9` to `c947de3`) were GPL-3.0 and are not used;
+  the repository is MIT from `28425db` through the ported commit.
+- **Quartermaster.** The Recon classifier of
   [Quartermaster](https://github.com/valleytechsolutions/Quartermaster) 1.2.1
   (`quartermaster/recon.py`, `recon_vendors.py`, commit `531be55`, MIT,
-  Copyright (c) 2026 Valleytech Solutions) applies the same rules, grades and
-  201 vendor prefixes; it groups trackers and radio tools into fewer
-  categories. Quartermaster became GPL-3.0 in 1.2.2 (`6dbf318`); nothing from
-  1.2.2 or later is used.
+  Copyright (c) 2026 Valleytech Solutions) uses the same grades and the same
+  201 vendor prefixes and texts, and groups trackers and radio tools into fewer
+  categories. It differs from Dragon Detector in a few address and
+  malformed-payload rules (no local-address patterns, no random-address Axon
+  clue, and malformed payloads are dropped); LOOKOUT follows Dragon Detector
+  there. Quartermaster became GPL-3.0 in 1.2.2 (`6dbf318`); nothing from 1.2.2
+  or later is used.
+- **ESP32 Marauder.** Dragon Detector adapted part of its passive Wi-Fi and BLE
+  detectors (the Pwnagotchi peer beacon, the DULT tracker UUID, the Flock name
+  and manufacturer rule and the Pager address heuristic) from
+  [ESP32 Marauder](https://github.com/justcallmekoko/ESP32Marauder), MIT,
+  Copyright (c) 2020 Just Call Me Koko (Dragon Detector's reference commit
+  `8ae4622abcc9c9c5729d4e97491907581d7f0c34`); LOOKOUT carries those
+  adaptations. Marauder's MIT notice ships in this repository as
+  `modules/poom_wifi_attacks/MARAUDER_LICENSE.txt`.
+- **Where LOOKOUT differs from Dragon Detector on purpose.** Address and
+  vendor-prefix evidence still counts when the rest of an advertisement is
+  malformed or empty, and when one frame carries several Remote ID Basic IDs
+  the first is shown (Dragon Detector keeps the last).
 - **Scope.** LOOKOUT looks for device types. Dragon Detector's behaviour alarms
   (disconnect bursts, SSID conflicts, BLE advertising bursts), its own Dragon
   fox training beacon and its opt-in adult-device mode are not part of it. For
@@ -348,10 +401,27 @@ tests/host/run_lookout_tests.sh            # Linux/macOS/MSYS, uses ASan/UBSan w
 .\tests\host\run_lookout_tests.ps1         # Windows, gcc/g++ on PATH
 ```
 
-They run the classifier (every rule, malformed payloads, 400,000 random
-inputs), the radio engine on a fake clock (window timing and overlap, radio
-failure fallback, grading, both hunt kinds, Wi-Fi channel lock and sweep, table
-eviction, the SD watch list and log on a fake card, the shipped `targets.csv`)
-and every screen with the real display code. Screen dumps land in
-`build/host-lookout/screens`, as PNG files too when Python with Pillow is
-installed.
+They run:
+
+- the classifier: a fixture for every evidence text it can report (a check
+  reads `poom_lookout_sig.c` and fails for any outcome no test produces, apart
+  from a short list that a stronger rule always replaces), every vendor-prefix
+  row, malformed payloads, Remote ID single messages, message packs and NAN
+  frames, the watch-list parser, and 400,000 random inputs with every output
+  string checked;
+- the radio engine on a fake clock: window timing and overlap, BLE and Wi-Fi
+  start failures, timers past 2^31 ms and across the 2^32 wrap, grading, both
+  hunt kinds, the Wi-Fi channel lock, sweep and type-hunt channel discovery,
+  eviction order, a stop that times out, the SD watch list (byte-order mark,
+  long lines, the 16 KB limit) and the log on a fake card that behaves like
+  FATFS (header once, commits about once a second, formula guard, a device that
+  changes type, mount, write and commit failures), and the shipped `targets.csv`;
+- every screen with the real display code, plus the real UI task driven by a
+  key script: toasts that clear on still screens, TARGETS and SETTINGS by key,
+  the alert task's buzzer level restored on exit, radio and SD log errors,
+  `RADIO BUSY`, and timers at high uptimes.
+
+`run_lookout_tests.sh` builds with AddressSanitizer and UBSan when the
+compiler has them; `run_lookout_tests.ps1` runs the same tests without them.
+Screen dumps land in `build/host-lookout/screens`, as PNG files too when Python
+with Pillow is installed.

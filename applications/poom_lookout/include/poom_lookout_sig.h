@@ -7,13 +7,14 @@
 // The matching rules are a C port of the MIT-licensed detection logic in
 // valleytechsolutions/Dragon-Detector (firmware/include/detection.h, axon.h,
 // vendor_prefixes.h at commit b80165509e2d4b89e09aa2738bf224e118e80819,
-// Copyright (c) 2026 Valleytech Custom Solutions), the same rule set as the
-// MIT-era Recon classifier of valleytechsolutions/Quartermaster 1.2.1
-// (commit 531be55, Copyright (c) 2026 Valleytech Solutions). Both were MIT
-// licensed at those commits; no later GPL code is used. Public identifier
-// facts were cross-checked against Colonel Panic's MIT-licensed AXEOFF /
-// Flock-You / OUI-SPY Unified Blue; none of their code is included. See
-// docs/LOOKOUT.md.
+// Copyright (c) 2026 Valleytech Custom Solutions), which is the authoritative
+// source. The MIT-era Recon classifier of valleytechsolutions/Quartermaster
+// 1.2.1 (commit 531be55, Copyright (c) 2026 Valleytech Solutions) has the same
+// vendor prefixes and named signatures but differs in a few address and
+// malformed-payload rules. Both were MIT licensed at those commits; no later
+// GPL code is used. Public identifier facts were cross-checked against
+// Colonel Panic's MIT-licensed AXEOFF / Flock-You / OUI-SPY Unified Blue;
+// none of their code is included. See docs/LOOKOUT.md.
 //
 // A match is broadcast evidence only. It never proves that a device is
 // recording, who owns it, or what it is used for.
@@ -70,8 +71,8 @@ typedef struct
     const char *evidence;/* static (or watch-list owned) text; never NULL */
 } lk_match_t;
 
-#define LK_NAME_LEN  (33U)
-#define LK_ID_LEN    (21U)
+#define LK_NAME_LEN  (41U)  /* 40 characters: a 32-byte SSID or a 40-digit Remote ID */
+#define LK_ID_LEN    (41U)  /* Remote ID basic ID: 20 characters, or 20 bytes as hex */
 
 typedef struct
 {
@@ -80,7 +81,7 @@ typedef struct
     bool remote_id;              /* decoded ASTM F3411 Remote ID */
     uint8_t channel;             /* Wi-Fi DS channel IE, 0 if absent */
     char name[LK_NAME_LEN];      /* BLE name or beacon SSID (printable) */
-    char drone_id[LK_ID_LEN];    /* Remote ID basic ID, if decoded */
+    char drone_id[LK_ID_LEN];    /* first Remote ID basic ID, if decoded (types 3 and 4 in hex) */
 } lk_result_t;
 
 /* ---- Category metadata ------------------------------------------------- */
@@ -109,10 +110,8 @@ bool lk_classify_ble(const uint8_t *adv, size_t adv_len,
  */
 bool lk_classify_wifi(const uint8_t *frame, size_t len, lk_result_t *out);
 
-/** Registry vendor label for a universally administered unicast address. */
-const char *lk_vendor_name(const uint8_t mac[6]);
-
-/** Address-only evidence (vendor table, research prefixes). */
+/** Address-only evidence (vendor table, research prefixes). The evidence of a
+ *  vendor-table match is that row's text, which names the registered vendor. */
 lk_match_t lk_address_hint(const uint8_t mac[6], bool public_address, lk_match_t current);
 
 /* ---- SD-card watch list ------------------------------------------------ */

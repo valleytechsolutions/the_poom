@@ -340,6 +340,15 @@ typedef struct
     lk_screen_t back;
 } lk_hunt_ui_t;
 
+/* A job that runs every `period` ms, or at once when forced. All UI timers
+ * are "time since" values, so none of them misfires when the millisecond
+ * uptime passes 2^31 or wraps after 49.7 days; nothing uses 0 as "now". */
+typedef struct
+{
+    uint32_t last_ms;
+    bool force;
+} lk_every_t;
+
 typedef struct
 {
     QueueHandle_t input;
@@ -375,7 +384,8 @@ typedef struct
     lk_stats_t stats;
     uint8_t types_scanned;
 
-    uint32_t flash_until[LK_CAT_COUNT];
+    uint32_t flash_mask;     /* rows flashing for a new device */
+    uint32_t flash_ms[LK_CAT_COUNT];
     uint32_t cat_alert_ms[LK_CAT_COUNT];
     uint32_t alerted_mask;
     uint32_t pending_mask;   /* types waiting for their alert, best first */
@@ -384,14 +394,16 @@ typedef struct
     lk_event_t last_ev[LK_CAT_COUNT];
     char toast1[22];
     char toast2[33];
-    uint32_t toast_until;
+    bool toast_on;
+    uint32_t toast_ms;
+    bool log_warned;         /* "SD LOG STOPPED" shown for this scan */
 
     lk_hunt_ui_t hunt;
 
-    uint32_t next_poll_ms;
-    uint32_t next_list_ms;
-    uint32_t next_detail_ms;
-    uint32_t next_draw_ms;
+    lk_every_t poll;         /* counts and stats */
+    lk_every_t list_poll;    /* SCR_CATEGORY device list */
+    lk_every_t detail_poll;  /* SCR_DETAIL device */
+    uint32_t drawn_ms;
     bool redraw;
     uint8_t anim;
 } lk_ui_t;
@@ -439,9 +451,12 @@ static uint32_t now_ms_(void)
     return (uint32_t)(esp_timer_get_time() / 1000LL);
 }
 
-static bool time_reached_(uint32_t now, uint32_t at)
+static bool every_due_(lk_every_t *t, uint32_t now, uint32_t period)
 {
-    return (int32_t)(now - at) >= 0;
+    if(!t->force && (uint32_t)(now - t->last_ms) < period) return false;
+    t->force = false;
+    t->last_ms = now;
+    return true;
 }
 
 static void publish_resume_(void)
@@ -718,7 +733,7 @@ static void fx_ambient_(const lk_fx_state_t *st, uint32_t now)
 
 /* Fox hunt: LED bar in the target's color (more LEDs = closer) and an
  * AXEOFF-style lub-dub that speeds up from 2000 ms to 250 ms. */
-static void fx_hunt_(const lk_fx_state_t *st, uint32_t now, uint32_t *next_beat)
+static void fx_hunt_(const lk_fx_state_t *st, uint32_t now, uint32_t *beat_ms, uint32_t *beat_gap)
 {
     const uint8_t cat = st->hunt_cat < LK_CAT_COUNT ? st->hunt_cat : LK_CAT_FLOCK;
     const uint8_t *rgb = s_styles[cat].rgb;
@@ -731,7 +746,8 @@ static void fx_hunt_(const lk_fx_state_t *st, uint32_t now, uint32_t *next_beat)
             fx_set_((int)step, rgb, 6U);
         }
         fx_show_();
-        *next_beat = now + 400U;
+        *beat_ms = now;
+        *beat_gap = 400U;   /* first beat 400 ms after the target is back */
         return;
     }
     const uint16_t prox = st->prox > 1000U ? 1000U : st->prox;
@@ -741,8 +757,9 @@ static void fx_hunt_(const lk_fx_state_t *st, uint32_t now, uint32_t *next_beat)
         for(int i = 0; i < lit; ++i) fx_set_(i, rgb, 3U);
     }
     fx_show_();
-    if(!time_reached_(now, *next_beat)) return;
-    *next_beat = now + 2000U - (uint32_t)((prox * 1750U) / 1000U);
+    if((uint32_t)(now - *beat_ms) < *beat_gap) return;
+    *beat_ms = now;
+    *beat_gap = 2000U - (uint32_t)((prox * 1750U) / 1000U);
     const uint32_t lub = 600U + (prox * 600U) / 1000U;
     const uint32_t dub = (lub * 3U) / 4U;
     for(int beat = 0; beat < 2 && !s_fx_stop; ++beat)
@@ -766,8 +783,9 @@ static void fx_hunt_(const lk_fx_state_t *st, uint32_t now, uint32_t *next_beat)
 static void fx_task_(void *arg)
 {
     (void)arg;
-    uint32_t next_presence = now_ms_() + LK_PRESENCE_MS;
-    uint32_t next_beat = 0;
+    uint32_t presence_ms = now_ms_();
+    uint32_t beat_ms = presence_ms;
+    uint32_t beat_gap = 0U;   /* a hunt beats at once */
     while(!s_fx_stop)
     {
         uint8_t code;
@@ -783,19 +801,21 @@ static void fx_task_(void *arg)
         const uint32_t now = now_ms_();
         if(st.hunt)
         {
-            fx_hunt_(&st, now, &next_beat);
+            fx_hunt_(&st, now, &beat_ms, &beat_gap);
+            presence_ms = now;
             continue;
         }
-        next_beat = now;
+        beat_ms = now;
+        beat_gap = 0U;
         fx_ambient_(&st, now);
         if(st.presence >= LK_CAT_COUNT || !st.heartbeat || (!st.sound && !st.leds))
         {
-            next_presence = now + LK_PRESENCE_MS;
+            presence_ms = now;
         }
-        else if(time_reached_(now, next_presence))
+        else if((uint32_t)(now - presence_ms) >= LK_PRESENCE_MS)
         {
             /* Flock-You style: a soft blip while the device stays in range. */
-            next_presence = now + LK_PRESENCE_MS;
+            presence_ms = now;
             fx_play_code_((uint8_t)(FX_PRESENCE | st.presence), &st);
         }
     }
@@ -975,9 +995,9 @@ static void tiny_center_(int16_t y, const char *s)
 
 /* The 3x5 font only has 0-9, A-Z and : - . / so text from elsewhere
  * (evidence, type titles, device names, error names) is rewritten to read
- * well in it: a spaced '+' or '&' becomes AND, ';' '!' '?' end a phrase,
- * brackets, commas and quotes are dropped, anything else is a space, and
- * runs of spaces collapse. */
+ * well in it: a spaced '+' or '&' becomes AND, ';' '!' '?' end a phrase
+ * with one '.', brackets, commas and quotes are dropped, anything else is
+ * a space, and runs of spaces collapse. */
 static void tiny_fit_(const char *in, char *out, size_t cap)
 {
     size_t n = 0;
@@ -994,7 +1014,11 @@ static void tiny_fit_(const char *in, char *out, size_t cap)
         else if((c == '+' || c == '&') && p > in && p[-1] == ' ' && p[1] == ' ')
             put = "AND";
         else if(c == ';' || c == '!' || c == '?')
-            put = ".";
+        {
+            /* End the phrase once: no space before the stop, never "..". */
+            while(n > 0U && out[n - 1U] == ' ') --n;
+            put = n > 0U && out[n - 1U] != '.' ? "." : "";
+        }
         else if(c == ',' || c == '(' || c == ')' || c == '\'' || c == '"')
             put = "";
         for(; *put != '\0'; ++put)
@@ -1117,8 +1141,19 @@ static void mac_full_(const uint8_t a[6], char *out, size_t n)
     (void)snprintf(out, n, "%02X:%02X:%02X:%02X:%02X:%02X", a[0], a[1], a[2], a[3], a[4], a[5]);
 }
 
+/* Header status: a radio that keeps failing to start, or an SD log that
+ * stopped, replaces the phase for as long as it lasts. */
 static void phase_text_(const lk_stats_t *st, char *out, size_t n)
 {
+    if(st->ble_error != ESP_OK || st->wifi_error != ESP_OK || st->log_failed)
+    {
+        (void)snprintf(out, n, "%s",
+                       st->ble_error != ESP_OK && st->wifi_error != ESP_OK ? "RADIO ERR"
+                       : st->ble_error != ESP_OK                           ? "BLE ERR"
+                       : st->wifi_error != ESP_OK                          ? "WIFI ERR"
+                                                                           : "LOG ERR");
+        return;
+    }
     const uint32_t secs = st->elapsed_ms / 1000U;
     char t[8];
     if(secs >= 6000U) (void)snprintf(t, sizeof(t), "99:59");
@@ -1136,8 +1171,14 @@ static void toast_(lk_ui_t *ui, const char *line1, const char *line2)
 {
     (void)snprintf(ui->toast1, sizeof(ui->toast1), "%s", line1 != NULL ? line1 : "");
     (void)snprintf(ui->toast2, sizeof(ui->toast2), "%s", line2 != NULL ? line2 : "");
-    ui->toast_until = now_ms_() + LK_TOAST_MS;
+    ui->toast_on = ui->toast1[0] != '\0';
+    ui->toast_ms = now_ms_();
     ui->redraw = true;
+}
+
+static bool toast_live_(const lk_ui_t *ui, uint32_t now)
+{
+    return ui->toast_on && (uint32_t)(now - ui->toast_ms) < LK_TOAST_MS;
 }
 
 /* Toasts sit just above the footer and start on a row boundary, so the rows
@@ -1145,7 +1186,7 @@ static void toast_(lk_ui_t *ui, const char *line1, const char *line2)
  * the band above the footer. */
 static void toast_draw_(const lk_ui_t *ui, uint32_t now)
 {
-    if(time_reached_(now, ui->toast_until) || ui->toast1[0] == '\0') return;
+    if(!toast_live_(ui, now)) return;
     const bool two = ui->toast2[0] != '\0';
     const int16_t y = two ? (int16_t)(ROW_Y0 + 3 * ROW_STEP - 1) : (int16_t)(FOOTER_Y - 11);
     const int16_t h = (int16_t)(FOOTER_Y - y);
@@ -1295,7 +1336,8 @@ static void events_(lk_ui_t *ui, uint32_t now)
     {
         if(ev.category >= LK_CAT_COUNT) continue;
         any = true;
-        ui->flash_until[ev.category] = now + LK_FLASH_MS;
+        ui->flash_ms[ev.category] = now;
+        ui->flash_mask |= LK_CAT_BIT(ev.category);
         ui->last_ev[ev.category] = ev;
         const bool eligible = (ui->alerted_mask & LK_CAT_BIT(ev.category)) == 0U ||
                               (uint32_t)(now - ui->cat_alert_ms[ev.category]) >= cooldown_ms_(ev.category);
@@ -1303,7 +1345,7 @@ static void events_(lk_ui_t *ui, uint32_t now)
     }
     if(any)
     {
-        ui->next_poll_ms = now;   /* show the new count right away */
+        ui->poll.force = true;   /* show the new count right away */
         ui->redraw = true;
     }
     if(ui->screen == SCR_HUNT)
@@ -1347,7 +1389,10 @@ static void hunt_poll_(lk_ui_t *ui, uint32_t now)
         if(h->by_category && memcmp(hs.addr, h->addr, 6) != 0)
         {
             memcpy(h->addr, hs.addr, 6);   /* another member took over */
+            /* Its readings are not comparable with the last member's. */
             h->have_ema = false;
+            h->have_peak = false;
+            h->trend = 0;
             hunt_member_label_(h, now, true);
         }
         h->samples = hs.samples;
@@ -1404,9 +1449,14 @@ static void poll_(lk_ui_t *ui, uint32_t now)
 {
     if(!ui->scanning) return;
     events_(ui, now);
-    if(time_reached_(now, ui->next_poll_ms))
+    /* A row stops flashing for good once its time is up. */
+    for(uint8_t c = 0; c < LK_CAT_COUNT; ++c)
     {
-        ui->next_poll_ms = now + LK_POLL_MS;
+        if((ui->flash_mask & LK_CAT_BIT(c)) != 0U && (uint32_t)(now - ui->flash_ms[c]) >= LK_FLASH_MS)
+            ui->flash_mask &= ~LK_CAT_BIT(c);
+    }
+    if(every_due_(&ui->poll, now, LK_POLL_MS))
+    {
         uint16_t counts[LK_CAT_COUNT];
         uint32_t live = 0;
         uint32_t total = 0;
@@ -1418,17 +1468,24 @@ static void poll_(lk_ui_t *ui, uint32_t now)
             ui->total = total;
             rows_rebuild_(ui);
         }
+        const lk_stats_t before = ui->stats;
         lk_engine_stats(&ui->stats);
+        if(ui->stats.ble_error != before.ble_error || ui->stats.wifi_error != before.wifi_error ||
+           ui->stats.log_failed != before.log_failed)
+            ui->redraw = true;
+        if(ui->stats.log_failed && !ui->log_warned)
+        {
+            ui->log_warned = true;
+            toast_(ui, "SD LOG STOPPED", "CHECK THE SD CARD");
+        }
     }
-    if(ui->screen == SCR_CATEGORY && time_reached_(now, ui->next_list_ms))
+    if(ui->screen == SCR_CATEGORY && every_due_(&ui->list_poll, now, LK_LIST_POLL_MS))
     {
-        ui->next_list_ms = now + LK_LIST_POLL_MS;
         list_refresh_(ui);
         ui->redraw = true;
     }
-    if(ui->screen == SCR_DETAIL && time_reached_(now, ui->next_detail_ms))
+    if(ui->screen == SCR_DETAIL && every_due_(&ui->detail_poll, now, LK_DETAIL_POLL_MS))
     {
-        ui->next_detail_ms = now + LK_DETAIL_POLL_MS;
         lk_device_t d;
         const int found = lk_engine_device(ui->detail.transport, ui->detail.addr, &d);
         if(found > 0)
@@ -1480,6 +1537,12 @@ static void scan_start_(lk_ui_t *ui, uint8_t mode)
         return;
     }
     busy_screen_(m->title, "STARTING...");
+    /* An earlier stop that timed out leaves its engine to be finished here. */
+    if(lk_engine_running() && lk_engine_stop() != ESP_OK)
+    {
+        toast_(ui, "RADIO BUSY", "TRY AGAIN IN A MOMENT");
+        return;
+    }
     ble_owners_stop_();
     const esp_err_t err = lk_engine_start(&cfg);
     if(err != ESP_OK)
@@ -1494,7 +1557,7 @@ static void scan_start_(lk_ui_t *ui, uint8_t mode)
     ui->scanning = true;
     ui->types_scanned = mask_count_(cfg.category_mask);
     memset(ui->counts, 0, sizeof(ui->counts));
-    memset(ui->flash_until, 0, sizeof(ui->flash_until));
+    ui->flash_mask = 0U;
     memset(ui->cat_alert_ms, 0, sizeof(ui->cat_alert_ms));
     memset(&ui->stats, 0, sizeof(ui->stats));
     ui->live_mask = 0;
@@ -1505,21 +1568,36 @@ static void scan_start_(lk_ui_t *ui, uint8_t mode)
     ui->alerted_mask = 0;
     ui->pending_mask = 0;
     ui->any_alert = false;
-    ui->next_poll_ms = 0;
+    ui->log_warned = false;
+    ui->poll.force = true;
     ui->screen = SCR_LIVE;
     fx_set_scan_(true);
 }
 
-static void scan_stop_(lk_ui_t *ui)
+/* Returns false when the radio engine did not stop in time. THREAT DETECT
+ * then stays in the scan, because the engine's task still owns the radios,
+ * and the next B (or the next start) finishes the stop. */
+static bool scan_stop_(lk_ui_t *ui)
 {
-    if(!ui->scanning) return;
+    if(!ui->scanning) return true;
     busy_screen_(mode_title_(ui), "STOPPING...");
     lk_engine_hunt_stop();
-    lk_engine_stop();
+    if(ui->hunt.active)
+    {
+        ui->hunt.active = false;
+        fx_set_hunt_(false, LK_CAT_NONE, false, 0);
+        if(ui->screen == SCR_HUNT) ui->screen = SCR_LIVE;
+    }
+    if(lk_engine_stop() != ESP_OK)
+    {
+        ESP_LOGE(TAG, "radio engine did not stop in time");
+        toast_(ui, "RADIO BUSY", "PRESS B TO TRY AGAIN");
+        return false;
+    }
     ui->scanning = false;
-    ui->hunt.active = false;
     fx_set_scan_(false);
     ui->screen = SCR_HUB;
+    return true;
 }
 
 static void hunt_begin_(lk_ui_t *ui, bool by_category, const lk_device_t *dev, uint8_t category)
@@ -1566,8 +1644,8 @@ static void hunt_end_(lk_ui_t *ui)
     ui->hunt.active = false;
     fx_set_hunt_(false, LK_CAT_NONE, false, 0);
     ui->screen = ui->hunt.back;
-    ui->next_list_ms = 0;
-    ui->next_detail_ms = 0;
+    ui->list_poll.force = true;
+    ui->detail_poll.force = true;
 }
 
 static void sound_toggle_(lk_ui_t *ui)
@@ -1640,6 +1718,12 @@ static void draw_radar_(const lk_ui_t *ui)
         (void)snprintf(line, sizeof(line), "SD %u", (unsigned)ui->stats.rules_loaded);
         tiny_(2, 36, line);
     }
+    if(ui->stats.rules_bad_line > 0)
+    {
+        /* First targets.csv line that was skipped. */
+        (void)snprintf(line, sizeof(line), "BAD L%d", ui->stats.rules_bad_line > 9999 ? 9999 : ui->stats.rules_bad_line);
+        tiny_right_(123, 36, line);
+    }
     if(ui->stats.ble_error != ESP_OK) tiny_(2, 42, "BLE ERR");
     if(ui->stats.wifi_error != ESP_OK) tiny_right_(123, 42, "WIFI ERR");
     (void)snprintf(line, sizeof(line), "LISTENING FOR %u TYPES", (unsigned)ui->types_scanned);
@@ -1671,7 +1755,8 @@ static void draw_live_(lk_ui_t *ui, uint32_t now)
         (void)snprintf(num, sizeof(num), "%u", (unsigned)ui->counts[c]);
         text_right_(114, y, num);
         live_dot_(120, (int16_t)(y + 3), (ui->live_mask & LK_CAT_BIT(c)) != 0U);
-        const bool flashing = !time_reached_(now, ui->flash_until[c]) && ((now / 200U) % 2U) == 0U;
+        const bool flashing = (ui->flash_mask & LK_CAT_BIT(c)) != 0U && (uint32_t)(now - ui->flash_ms[c]) < LK_FLASH_MS &&
+                              ((now / 200U) % 2U) == 0U;
         if((i == ui->live_sel) != flashing) select_bar_(y);
     }
     scrollbar_(ui->live_scroll, ROWS, ui->row_count);
@@ -1789,8 +1874,10 @@ static void draw_hunt_(lk_ui_t *ui)
     lk_hunt_ui_t *h = &ui->hunt;
     char line[40];
     char right[12];
+    const bool radio_err = (h->transport == LK_TR_BLE ? ui->stats.ble_error : ui->stats.wifi_error) != ESP_OK;
     (void)snprintf(line, sizeof(line), "HUNT %s", lk_category_label(h->category));
-    if(h->transport == LK_TR_WIFI && h->channel != 0U) (void)snprintf(right, sizeof(right), "WIFI %u", (unsigned)h->channel);
+    if(radio_err) (void)snprintf(right, sizeof(right), "%s", h->transport == LK_TR_BLE ? "BLE ERR" : "WIFI ERR");
+    else if(h->transport == LK_TR_WIFI && h->channel != 0U) (void)snprintf(right, sizeof(right), "WIFI %u", (unsigned)h->channel);
     else (void)snprintf(right, sizeof(right), "%s", h->transport == LK_TR_WIFI ? "WIFI" : "BLE");
     header_(line, right);
     if(!h->by_category) text_clip_(2, 13, h->label, 21U);
@@ -1805,7 +1892,8 @@ static void draw_hunt_(lk_ui_t *ui)
         poom_arduboy_set_text_size(2);
         text_center_size_(29, h->seen ? "LOST" : "SEARCHING", 2U);
         poom_arduboy_set_text_size(1);
-        tiny_center_(47, h->seen ? "SIGNAL LOST  KEEP MOVING" : "WAITING FOR THE TARGET");
+        tiny_center_(47, radio_err ? "RADIO FAILED  RETRYING" : h->seen ? "SIGNAL LOST  KEEP MOVING"
+                                                                        : "WAITING FOR THE TARGET");
     }
     else
     {
@@ -1895,7 +1983,7 @@ static const char *setting_hint_(const lk_prefs_t *p, uint8_t id)
         case SET_MINCONF: return "LOWEST MATCH GRADE TO COUNT";
         case SET_SOUND: return "BUZZER ALERTS";
         case SET_LEDS: return "RGB ALERTS AND LIVE GLOW";
-        case SET_HEARTBEAT: return "BLIP WHILE FLOCK/AXON STAY NEAR";
+        case SET_HEARTBEAT: return "FOR FLOCK ALPR RAVEN AXON WATCH";
         case SET_VOLUME: return "BUZZER LEVEL";
         case SET_BRIGHT: return "RGB BRIGHTNESS";
         case SET_SDLOG: return "SAVE HITS TO SD /LOOKOUT";
@@ -2039,7 +2127,7 @@ static bool key_(lk_ui_t *ui, uint8_t button)
 
         case SCR_LIVE:
             if(delta != 0) ui->live_sel = wrap_(ui->live_sel, delta, ui->row_count);
-            else if(button == BUTTON_B) scan_stop_(ui);
+            else if(button == BUTTON_B) (void)scan_stop_(ui);
             else if(button == BUTTON_LEFT) sound_toggle_(ui);
             else if(ui->row_count > 0U && ui->live_sel < ui->row_count)
             {
@@ -2052,7 +2140,7 @@ static bool key_(lk_ui_t *ui, uint8_t button)
                     ui->sel_valid = false;
                     ui->list_count = 0;
                     ui->screen = SCR_CATEGORY;
-                    ui->next_list_ms = 0;
+                    ui->list_poll.force = true;
                     list_refresh_(ui);
                 }
                 else if(button == BUTTON_RIGHT) hunt_begin_(ui, true, NULL, c);
@@ -2075,7 +2163,7 @@ static bool key_(lk_ui_t *ui, uint8_t button)
                 {
                     ui->detail = *d;
                     ui->detail_found = true;
-                    ui->next_detail_ms = 0;
+                    ui->detail_poll.force = true;
                     ui->screen = SCR_DETAIL;
                 }
                 else if(button == BUTTON_RIGHT) hunt_begin_(ui, false, d, d->category);
@@ -2086,7 +2174,7 @@ static bool key_(lk_ui_t *ui, uint8_t button)
             if(button == BUTTON_B)
             {
                 ui->screen = SCR_CATEGORY;
-                ui->next_list_ms = 0;
+                ui->list_poll.force = true;
             }
             else if(button == BUTTON_A || button == BUTTON_RIGHT)
             {
@@ -2195,30 +2283,34 @@ static void ui_task_(void *arg)
 
     for(;;)
     {
-        if(s_ui_stop) break;
         lk_key_t key;
-        bool keep = true;
-        if(xQueueReceive(ui->input, &key, pdMS_TO_TICKS(LK_TICK_MS)) == pdTRUE)
+        bool keep = !s_ui_stop;
+        if(keep && xQueueReceive(ui->input, &key, pdMS_TO_TICKS(LK_TICK_MS)) == pdTRUE)
         {
             keep = key_(ui, key.button);
             /* Drain the rest of a burst before redrawing. */
             while(keep && !s_ui_stop && xQueueReceive(ui->input, &key, 0) == pdTRUE) keep = key_(ui, key.button);
         }
-        if(!keep) break;
+        /* Leaving (B on the hub, or a stop request): never while the radio
+         * engine still runs, so nothing else can take the radios from it. */
+        if((!keep || s_ui_stop) && scan_stop_(ui)) break;
         const uint32_t now = now_ms_();
         poll_(ui, now);
-        const bool animated = ui->screen == SCR_LIVE || ui->screen == SCR_HUNT ||
-                              !time_reached_(now, ui->toast_until);
-        if(ui->redraw || (animated && time_reached_(now, ui->next_draw_ms)))
+        if(ui->toast_on && !toast_live_(ui, now))
+        {
+            ui->toast_on = false;   /* clear the box even on a screen that is not animated */
+            ui->redraw = true;
+        }
+        const bool animated = ui->screen == SCR_LIVE || ui->screen == SCR_HUNT || ui->toast_on;
+        if(ui->redraw || (animated && (uint32_t)(now - ui->drawn_ms) >= LK_DRAW_MS))
         {
             ui->anim++;
             draw_(ui, now);
             ui->redraw = false;
-            ui->next_draw_ms = now + LK_DRAW_MS;
+            ui->drawn_ms = now;
         }
     }
 
-    if(ui->scanning) scan_stop_(ui);
     prefs_save_(ui);
     fx_stop_(ui);
     session_release_(ui);
@@ -2233,13 +2325,21 @@ bool menu_lookout_is_active(void)
     return active;
 }
 
-void menu_lookout_stop(void)
+bool menu_lookout_stop(void)
 {
-    if(!menu_lookout_is_active()) return;
-    s_ui_stop = true;
-    const uint32_t start = now_ms_();
-    while(menu_lookout_is_active() && (uint32_t)(now_ms_() - start) < LK_STOP_WAIT_MS) vTaskDelay(pdMS_TO_TICKS(10));
-    if(menu_lookout_is_active()) ESP_LOGE(TAG, "THREAT DETECT did not close in time");
+    if(menu_lookout_is_active())
+    {
+        s_ui_stop = true;
+        const uint32_t start = now_ms_();
+        while(menu_lookout_is_active() && (uint32_t)(now_ms_() - start) < LK_STOP_WAIT_MS)
+            vTaskDelay(pdMS_TO_TICKS(10));
+        if(menu_lookout_is_active())
+        {
+            ESP_LOGE(TAG, "THREAT DETECT did not close in time");
+            return false;
+        }
+    }
+    return !lk_engine_running() || lk_engine_stop() == ESP_OK;
 }
 
 void menu_lookout_show(void)

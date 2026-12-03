@@ -58,7 +58,7 @@ typedef struct
     uint8_t channel;        /* Wi-Fi channel it was heard on, 0 for BLE */
     int8_t rssi;            /* latest */
     int8_t best_rssi;
-    bool remote_id;
+    bool remote_id;         /* name holds a decoded Remote ID basic ID */
     uint16_t hits;
     uint32_t first_ms;
     uint32_t last_ms;
@@ -121,8 +121,12 @@ uint32_t lk_now_ms(void);
 
 /** Start listening. Loads the SD watch list in the background. */
 esp_err_t lk_engine_start(const lk_config_t *cfg);
-/** Stop all radios and free every resource. Blocks until finished. */
-void lk_engine_stop(void);
+/** Stop all radios and free every resource. Blocks up to 8 s. Returns
+ *  ESP_OK once the engine is fully down (or was not running), or
+ *  ESP_ERR_TIMEOUT when its task has not finished yet: the radios may still
+ *  be on, and a later stop or start completes the cleanup. */
+esp_err_t lk_engine_stop(void);
+/** True from a successful start until a stop that returned ESP_OK. */
 bool lk_engine_running(void);
 void lk_engine_set_config(const lk_config_t *cfg);
 void lk_engine_get_config(lk_config_t *out);

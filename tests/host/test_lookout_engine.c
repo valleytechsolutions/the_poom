@@ -10,10 +10,16 @@
 //   - adverts are graded (MIN MATCH) before they count, alert or feed a
 //     category hunt; category hunts switch members with hysteresis;
 //   - a Wi-Fi device hunt locks the channel, then sweeps when quiet;
+//   - a type hunt adds channels where members turn up; Wi-Fi channels come
+//     from the beacon only when they are plausible;
 //   - device listing keeps the best entries when a type has more devices
-//     than fit; eviction; table lookups report busy vs gone;
-//   - the SD watch list loads, every new device is logged, the CSV header is
-//     written once per file.
+//     than fit; eviction order; table lookups report busy vs gone;
+//   - the SD watch list loads (BOM, long lines), every new device and type
+//     change is logged, the CSV header is written once per file even with
+//     FATFS-style append streams, rows are committed with fsync, formulas
+//     are defused, and a card failure stops the log;
+//   - timers keep working past 2^31 ms of uptime and across the 2^32 wrap;
+//   - a stop that times out is finished by the next stop or start.
 //
 // Run it from an output folder: the fake SD card is the folder "lookout_sd"
 // in the current directory. See tests/host/run_lookout_tests.ps1 (Windows /
@@ -24,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #ifdef _WIN32
 #include <direct.h>
 #define lk_test_mkdir_(p) _mkdir(p)
@@ -63,6 +70,12 @@ static uint32_t fake_ms_(void)
     return (uint32_t)(g_fake_us / 1000LL);
 }
 
+/* Put the fake clock at a given uptime in milliseconds (64-bit). */
+static void set_uptime_ms_(int64_t ms)
+{
+    g_fake_us = ms * 1000LL;
+}
+
 /* ======================================================================== */
 /* Radio timeline                                                           */
 /* ======================================================================== */
@@ -83,8 +96,11 @@ static bool s_wifi_on;
 static bool s_promisc;
 static int s_overlaps;
 static int s_ble_attempts;
+static int s_wifi_attempts;
 static esp_err_t s_ble_start_rc;
 static esp_err_t s_wifi_init_rc;
+static uint8_t s_cur_ch;          /* channel the fake radio is tuned to */
+static uint8_t s_bad_channel;     /* esp_wifi_set_channel refuses this one */
 static int s_scan_type = -1;
 static poom_ble_scan_result_cb_t s_ble_cb;
 static wifi_promiscuous_cb_t s_wifi_cb;
@@ -121,6 +137,7 @@ void poom_ble_gatt_client_set_bonding(bool enable) { s_bonding = enable; }
 
 esp_err_t poom_wifi_ctrl_init_null(void)
 {
+    s_wifi_attempts++;
     if(s_wifi_init_rc != ESP_OK) return s_wifi_init_rc;
     if(s_ble_on) s_overlaps++;
     s_wifi_on = true;
@@ -151,6 +168,8 @@ esp_err_t esp_wifi_set_promiscuous_filter(const wifi_promiscuous_filter_t *f)
 esp_err_t esp_wifi_set_channel(uint8_t primary, wifi_second_chan_t second)
 {
     (void)second;
+    if(primary == 0U || primary == s_bad_channel) return ESP_ERR_INVALID_ARG;
+    s_cur_ch = primary;
     tl_(EV_CHANNEL, primary);
     return ESP_OK;
 }
@@ -166,9 +185,11 @@ esp_err_t esp_wifi_set_band_mode(wifi_band_mode_t mode)
 
 static bool s_sd_mounted;
 static int s_sd_unmounts;
+static esp_err_t s_sd_mount_rc;
 
 esp_err_t sd_card_mount_lean(void)
 {
+    if(s_sd_mount_rc != ESP_OK) return s_sd_mount_rc;
     s_sd_mounted = true;
     return ESP_OK;
 }
@@ -205,7 +226,7 @@ struct lk_fake_mutex
 };
 
 static void (*s_on_wait)(void);   /* test hook: radio traffic while the engine waits */
-static uint32_t s_stop_at_ms;
+static int64_t s_stop_at_us = -1; /* run_for_: stop the engine task at this fake time */
 static int s_lock_fail;           /* next N takes fail (busy) */
 static bool s_lock_busy;
 
@@ -246,7 +267,7 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *item, TickType_t wait)
     if(q == NULL || q->count == 0U)
     {
         g_fake_us += (int64_t)wait * 1000;
-        if(s_stop_at_ms != 0U && (int32_t)(fake_ms_() - s_stop_at_ms) >= 0) engine_request_stop_();
+        if(s_stop_at_us >= 0 && g_fake_us >= s_stop_at_us) engine_request_stop_();
         return pdFALSE;
     }
     memcpy(item, q->buf + q->head * q->item, q->item);
@@ -314,6 +335,45 @@ void vTaskDelay(uint32_t ticks)
 {
     g_fake_us += (int64_t)ticks * 1000;
 }
+
+/* ======================================================================== */
+/* stdio as FATFS does it                                                   */
+/* ======================================================================== */
+
+/* FATFS reports position 0 for a freshly opened append stream and only moves
+ * to the end on write; glibc's "a+" mode behaves the same way, so the log's
+ * header check sees what it sees on the card. fsync() is counted and can be
+ * made to fail like a pulled card, and writes can be made to fail. */
+static int s_fsync_calls;
+static int s_fsync_rc;
+static uint32_t s_fsync_ms[32];   /* fake time of each fsync() */
+
+static bool s_card_read_only;   /* the log opens, but every write fails (full or locked card) */
+
+static FILE *lk_test_fopen_(const char *path, const char *mode)
+{
+    if(strcmp(mode, "a") == 0) return fopen(path, s_card_read_only ? "r" : "a+");
+    return fopen(path, mode);
+}
+
+static int lk_test_fileno_(FILE *f)
+{
+    return f != NULL ? 3 : -1;
+}
+
+static int lk_test_fsync_(int fd)
+{
+    if(s_fsync_calls < 32) s_fsync_ms[s_fsync_calls] = fake_ms_();
+    s_fsync_calls++;
+    return fd >= 0 ? s_fsync_rc : -1;
+}
+
+#undef fopen
+#undef fileno
+#undef fsync
+#define fopen(path, mode) lk_test_fopen_((path), (mode))
+#define fileno(f) lk_test_fileno_(f)
+#define fsync(fd) lk_test_fsync_(fd)
 
 /* ======================================================================== */
 /* Code under test                                                          */
@@ -412,15 +472,23 @@ static void reset_fakes_(void)
     s_promisc = false;
     s_overlaps = 0;
     s_ble_attempts = 0;
+    s_wifi_attempts = 0;
     s_ble_start_rc = ESP_OK;
     s_wifi_init_rc = ESP_OK;
+    s_cur_ch = 0;
+    s_bad_channel = 0;
+    s_sd_mount_rc = ESP_OK;
+    s_sd_unmounts = 0;
+    s_fsync_calls = 0;
+    s_fsync_rc = 0;
+    s_card_read_only = false;
     s_scan_type = -1;
     s_ble_cb = NULL;
     s_wifi_cb = NULL;
     s_gatt_target_cleared = false;
     s_bonding = true;
     s_on_wait = NULL;
-    s_stop_at_ms = 0;
+    s_stop_at_us = -1;
     s_lock_fail = 0;
     s_lock_busy = false;
     s_task_fn = NULL;
@@ -448,17 +516,17 @@ static void run_for_(uint32_t ms)
     if(s_task_fn == NULL) return;
     s_stop = false;
     s_task_done = false;
-    s_stop_at_ms = fake_ms_() + ms;
+    s_stop_at_us = g_fake_us + (int64_t)ms * 1000LL;
     s_task_fn(s_task_arg);
-    s_stop_at_ms = 0;
+    s_stop_at_us = -1;
 }
 
 /* Stop: the task (already run to completion) is done, so this frees all. */
 static void stop_(void)
 {
     if(s_lk != NULL && !s_task_done) run_for_(1);
-    lk_engine_stop();
-    CHECK(s_lk == NULL && s_queue == NULL);
+    CHECK(lk_engine_stop() == ESP_OK);
+    CHECK(s_lk == NULL && s_queue == NULL && !lk_engine_running());
     CHECK(!s_ble_on && !s_wifi_on && !s_promisc);
 }
 
@@ -563,6 +631,320 @@ static void test_radio_failure_(void)
     lk_engine_stats(&st);
     CHECK(st.ble_error == ESP_FAIL);
     stop_();
+}
+
+/* ---- Long uptimes: no timer may treat "0" or a value 2^31 ms away as due. */
+static void check_alternation_(uint32_t t0, const char *what)
+{
+    int ble_on = 0, wifi_on = 0;
+    uint32_t first_wifi = 0, second_ble = 0;
+    for(size_t i = 0; i < s_tl_n; ++i)
+    {
+        if(s_tl[i].kind == EV_BLE_ON && ++ble_on == 2) second_ble = s_tl[i].ms - t0;
+        if(s_tl[i].kind == EV_WIFI_ON && ++wifi_on == 1) first_wifi = s_tl[i].ms - t0;
+    }
+    const bool ok = s_tl_n > 0 && s_tl[0].kind == EV_BLE_ON && s_tl[0].ms - t0 <= 200U && ble_on == 2 &&
+                    wifi_on == 1 && first_wifi >= 6000U && first_wifi <= 6200U && second_ble >= 12000U &&
+                    second_ble <= 12300U && s_overlaps == 0;
+    if(!ok) fprintf(stderr, "alternation failed: %s\n", what);
+    CHECK(ok);
+}
+
+static void test_long_uptime_(void)
+{
+    const int64_t saved = g_fake_us;
+    const int64_t starts[3] = {
+        (1LL << 31) + 5000LL,   /* 24.9 days: signed "now - 0" is negative */
+        (1LL << 31) - 3000LL,   /* crosses 2^31 during the run */
+        (1LL << 32) - 3000LL,   /* crosses the 49.7-day wrap of the ms clock */
+    };
+    for(int k = 0; k < 3; ++k)
+    {
+        reset_fakes_();
+        set_uptime_ms_(starts[k]);
+        lk_config_t c = cfg_(LK_RADIOS_BOTH, LK_CONF_MEDIUM, false);
+        const uint32_t t0 = fake_ms_();
+        CHECK(lk_engine_start(&c) == ESP_OK);
+        run_for_(14000);
+        check_alternation_(t0, k == 0 ? "past 2^31" : k == 1 ? "across 2^31" : "across 2^32");
+        stop_();
+    }
+    /* A failed radio still retries every 3 s, past 2^31 and across the wrap. */
+    for(int k = 0; k < 2; ++k)
+    {
+        reset_fakes_();
+        set_uptime_ms_(k == 0 ? (1LL << 31) + 5000LL : (1LL << 32) - 4000LL);
+        s_ble_start_rc = ESP_FAIL;
+        lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_MEDIUM, false);
+        CHECK(lk_engine_start(&c) == ESP_OK);
+        run_for_(10000);
+        CHECK(s_ble_attempts >= 3 && s_ble_attempts <= 5);
+        stop_();
+    }
+    g_fake_us = saved;
+}
+
+static void test_wifi_failure_(void)
+{
+    reset_fakes_();
+    s_wifi_init_rc = ESP_FAIL;
+    lk_config_t c = cfg_(LK_RADIOS_BOTH, LK_CONF_MEDIUM, false);
+    const uint32_t t0 = fake_ms_();
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    run_for_(20000);
+    /* BLE keeps the air: back on right after each failed Wi-Fi attempt. */
+    uint32_t ble_ms = 0;
+    uint32_t on_at = 0;
+    bool on = false;
+    for(size_t i = 0; i < s_tl_n; ++i)
+    {
+        if(s_tl[i].kind == EV_BLE_ON) { on = true; on_at = s_tl[i].ms; }
+        if(s_tl[i].kind == EV_BLE_OFF && on) { on = false; ble_ms += s_tl[i].ms - on_at; }
+    }
+    if(on) ble_ms += fake_ms_() - on_at;
+    CHECK(ble_ms >= 19000U);
+    CHECK(s_wifi_attempts >= 2 && s_wifi_attempts <= 4);
+    CHECK(s_tl_n > 0 && s_tl[0].kind == EV_BLE_ON && s_tl[0].ms - t0 <= 200U);
+    lk_stats_t st;
+    lk_engine_stats(&st);
+    CHECK(st.wifi_error == ESP_FAIL && st.ble_error == ESP_OK);
+    stop_();
+    /* Once Wi-Fi works again the error clears. */
+    reset_fakes_();
+    s_wifi_init_rc = ESP_FAIL;
+    c = cfg_(LK_RADIOS_WIFI, LK_CONF_MEDIUM, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    run_for_(1000);
+    lk_engine_stats(&st);
+    CHECK(st.wifi_error == ESP_FAIL);
+    s_wifi_init_rc = ESP_OK;
+    run_for_(4000);
+    lk_engine_stats(&st);
+    CHECK(st.wifi_error == ESP_OK);
+    stop_();
+}
+
+/* ---- Wi-Fi channel choice -------------------------------------------- */
+
+static size_t beacon_ch_(uint8_t *f, const uint8_t mac[6], const char *ssid, uint8_t ds)
+{
+    const size_t n = beacon_(f, mac, ssid);
+    f[n - 1] = ds;
+    return n;
+}
+
+static void test_wifi_channels_(void)
+{
+    CHECK(lk_frame_channel_(0, 6) == 6U);
+    CHECK(lk_frame_channel_(6, 5) == 6U);      /* heard next door: the AP is on 6 */
+    CHECK(lk_frame_channel_(11, 6) == 6U);     /* too far apart to be leakage */
+    CHECK(lk_frame_channel_(14, 13) == 13U);   /* not in the hop list */
+    CHECK(lk_frame_channel_(200, 36) == 36U);  /* nonsense */
+    CHECK(lk_frame_channel_(6, 36) == 36U);    /* 5 GHz: the tuned channel is right */
+
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_WIFI, LK_CONF_MEDIUM, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    const uint8_t target[6] = {0x00, 0xb4, 0x63, 1, 2, 3};   /* Ring OUI */
+    CHECK(lk_engine_hunt_device(LK_TR_WIFI, target, 0) == ESP_OK);
+    uint8_t f[128];
+    wifi_(f, beacon_ch_(f, target, "Home", 6), 5, -50);
+    lk_hunt_status_t hs;
+    lk_engine_hunt_status(&hs);
+    CHECK(hs.have_sample && hs.channel == 6U);
+    wifi_(f, beacon_ch_(f, target, "Home", 200), 36, -50);
+    lk_engine_hunt_status(&hs);
+    CHECK(hs.channel == 36U);
+    run_for_(500);
+    lk_device_t d;
+    CHECK(lk_engine_device(LK_TR_WIFI, target, &d) == 1 && d.channel == 6U);   /* the first frame's AP channel */
+    CHECK(s_lk->cur_channel == 36U && s_cur_ch == 36U);   /* locked to the latest sample's channel */
+
+    /* A channel the radio refuses is never reported as the current one. */
+    s_bad_channel = 40;
+    s_accept = true;
+    g_fake_us += 400000;
+    wifi_(f, beacon_ch_(f, target, "Home", 0), 40, -50);
+    lk_engine_hunt_status(&hs);
+    CHECK(hs.channel == 40U);
+    run_for_(500);
+    CHECK(s_lk->cur_channel == 36U && s_cur_ch == 36U);
+    lk_engine_hunt_stop();
+    s_accept = false;
+    stop_();
+}
+
+/* ---- Type hunt over Wi-Fi: members on new channels are found -------- */
+
+static const uint8_t HUNT_A[6] = {0x00, 0x25, 0xdf, 0xa0, 0, 1};   /* Axon OUI, channel 6 */
+static const uint8_t HUNT_B[6] = {0x00, 0x25, 0xdf, 0xb0, 0, 2};   /* Axon OUI, channel 40 */
+static int s_b_heard;
+
+static void feed_members_(void)
+{
+    if(!s_wifi_on) return;
+    uint8_t f[96];
+    if(s_cur_ch == 6U) wifi_(f, beacon_ch_(f, HUNT_A, "a", 6), 6, -75);
+    if(s_cur_ch == 40U)
+    {
+        wifi_(f, beacon_ch_(f, HUNT_B, "b", 0), 40, -40);
+        s_b_heard++;
+    }
+}
+
+static void test_type_hunt_channels_(void)
+{
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_WIFI, LK_CONF_MEDIUM, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    uint8_t f[96];
+    wifi_(f, beacon_ch_(f, HUNT_A, "a", 6), 6, -75);   /* only A is known */
+    run_for_(100);
+    CHECK(lk_engine_hunt_category(LK_CAT_AXON) == ESP_OK);
+    s_b_heard = 0;
+    s_on_wait = feed_members_;
+    run_for_(12000);
+    s_on_wait = NULL;
+    lk_hunt_status_t hs;
+    lk_engine_hunt_status(&hs);
+    /* B, 35 dB louder on channel 40, was found by a discovery hop and the
+     * hunt moved to it; afterwards the hop list holds both channels. */
+    CHECK(s_b_heard > 0);
+    CHECK(hs.active && memcmp(hs.addr, HUNT_B, 6) == 0 && hs.channel == 40U);
+    size_t on6 = 0, on40 = 0, other = 0;
+    const uint32_t t_end = fake_ms_();
+    for(size_t i = 0; i < s_tl_n; ++i)
+    {
+        if(s_tl[i].kind != EV_CHANNEL || t_end - s_tl[i].ms > 4000U) continue;
+        if(s_tl[i].arg == 6U) on6++;
+        else if(s_tl[i].arg == 40U) on40++;
+        else other++;
+    }
+    CHECK(on40 > 0U && on6 > 0U && other > 0U && other < on6 + on40);
+    lk_engine_hunt_stop();
+    s_accept = false;
+    stop_();
+}
+
+/* ---- Eviction order: priority first, then the longest silence -------- */
+
+static void ingest_(lk_engine_t *e, uint8_t a, uint8_t b, uint8_t category, uint32_t at)
+{
+    lk_obs_t o;
+    lk_device_t copy;
+    memset(&o, 0, sizeof(o));
+    mac_(o.addr, a, b);
+    o.transport = LK_TR_BLE;
+    o.category = category;
+    o.confidence = LK_CONF_STRONG;
+    o.rssi = -60;
+    o.evidence = "test";
+    (void)lk_ingest_(e, &o, at, &copy);
+}
+
+static void test_eviction_order_(void)
+{
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_WEAK, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    lk_engine_t *e = s_lk;
+    const uint32_t now = fake_ms_();
+    /* One Flock camera silent for 5000 s, the rest fresh iBeacons. A weighted
+     * score would drop the Flock camera; the documented order drops an
+     * iBeacon (lowest priority), the one silent the longest. */
+    ingest_(e, 8, 0, LK_CAT_FLOCK, now - 5000000U);
+    for(int i = 1; e->device_count < LK_MAX_DEVICES; ++i)
+        ingest_(e, (uint8_t)(8 + i / 200), (uint8_t)(i % 200), LK_CAT_IBEACON, now - 1000U + (uint32_t)i);
+    ingest_(e, 0x30, 1, LK_CAT_AIRTAG, now);
+    lk_device_t d;
+    uint8_t a[6];
+    mac_(a, 8, 0);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 1);          /* the Flock camera stays */
+    mac_(a, 8, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 0);          /* oldest iBeacon went */
+    mac_(a, 0x30, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 1);
+
+    /* A full table of more important devices does not take a newcomer. */
+    lk_engine_clear();
+    for(int i = 0; e->device_count < LK_MAX_DEVICES; ++i)
+        ingest_(e, (uint8_t)(0x40 + i / 200), (uint8_t)(i % 200), LK_CAT_FLOCK, now - 900000U);
+    ingest_(e, 0x31, 1, LK_CAT_IBEACON, now);
+    mac_(a, 0x31, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 0 && e->device_count == LK_MAX_DEVICES);
+    /* An equal-priority newcomer replaces the stalest one. */
+    ingest_(e, 0x32, 1, LK_CAT_ALPR, now);                   /* ALPR and FLOCK share priority 100 */
+    mac_(a, 0x32, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 1);
+    stop_();
+}
+
+/* ---- Remote ID serial kept over plain names --------------------------- */
+
+static void test_remote_id_name_(void)
+{
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_WEAK, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    uint8_t rid[31] = {30, 0x16, 0xfa, 0xff, 0x0d, 0x01, 0x02, 0x12};
+    memcpy(rid + 8, "SN-0042", 7);
+    ble_(rid, sizeof(rid), 0x50, 1, -60);
+    run_for_(100);
+    s_accept = true;
+    g_fake_us += 500000;
+    const uint8_t named[] = {6, 0x09, 'P', 'l', 'a', 'i', 'n', 3, 0x03, 0xfa, 0xff};
+    ble_(named, sizeof(named), 0x50, 1, -60);   /* FFFA without Remote ID: weak drone */
+    run_for_(100);
+    lk_device_t d;
+    uint8_t a[6];
+    mac_(a, 0x50, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 1 && strcmp(d.name, "SN-0042") == 0 && d.remote_id);
+    /* Remote ID without a Basic ID (location only) does not protect a name. */
+    uint8_t loc[31] = {30, 0x16, 0xfa, 0xff, 0x0d, 0x01, 0x12};
+    s_accept = true;
+    ble_(loc, sizeof(loc), 0x51, 1, -60);
+    run_for_(100);
+    s_accept = true;
+    g_fake_us += 500000;
+    const uint8_t named2[] = {6, 0x09, 'D', 'r', 'o', 'n', 'e', 3, 0x03, 0xfa, 0xff};
+    ble_(named2, sizeof(named2), 0x51, 1, -60);
+    run_for_(100);
+    mac_(a, 0x51, 1);
+    CHECK(lk_engine_device(LK_TR_BLE, a, &d) == 1 && strcmp(d.name, "Drone") == 0 && !d.remote_id &&
+          d.category == LK_CAT_DRONE && d.confidence == LK_CONF_STRONG);
+    s_accept = false;
+    stop_();
+}
+
+/* ---- A stop that times out is finished later ---------------------------- */
+
+static void test_stop_timeout_(void)
+{
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_MEDIUM, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    ingest_(s_lk, 0x70, 1, LK_CAT_AXON, fake_ms_());
+    /* The task never gets to run here, so it cannot finish in time. */
+    const uint32_t t0 = fake_ms_();
+    CHECK(lk_engine_stop() == ESP_ERR_TIMEOUT);
+    CHECK(fake_ms_() - t0 >= LK_STOP_WAIT_MS);
+    CHECK(lk_engine_running() && s_lk != NULL);               /* nothing freed under the task */
+    CHECK(lk_engine_start(&c) == ESP_ERR_INVALID_STATE);
+    /* The task finishes later; the next start cleans up and starts anew. */
+    run_for_(10);
+    CHECK(s_task_done && s_lk != NULL && s_lk->device_count == 1U);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    CHECK(s_lk != NULL && s_lk->device_count == 0U && !s_task_done);
+    stop_();
+    /* Or the next stop does. */
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    CHECK(lk_engine_stop() == ESP_ERR_TIMEOUT);
+    run_for_(10);
+    CHECK(lk_engine_stop() == ESP_OK && !lk_engine_running());
+    CHECK(lk_engine_stop() == ESP_OK);                         /* nothing running: fine */
 }
 
 static void feed_grading_(void)
@@ -936,6 +1318,213 @@ static void test_sd_(void)
     (void)remove(rules);
 }
 
+/* ---- SD log: commits, formulas, type changes, failures ----------------- */
+
+static char s_log_path[256];
+static uint8_t s_feed_next;
+static uint8_t s_feed_limit;
+static uint32_t s_feed_every_ms;
+static uint32_t s_feed_last_ms;
+
+static void sd_paths_(void)
+{
+    char dir[256];
+    (void)lk_test_mkdir_(SD_CARD_PATH);
+    snprintf(dir, sizeof(dir), "%s%s", SD_CARD_PATH, LK_SD_DIR);
+    (void)lk_test_mkdir_(dir);
+    snprintf(s_log_path, sizeof(s_log_path), "%s%s", SD_CARD_PATH, LK_SD_LOG_FILE);
+}
+
+static void read_log_(char *buf, size_t cap)
+{
+    buf[0] = '\0';
+    FILE *f = fopen(s_log_path, "rb");
+    if(f == NULL) return;
+    const size_t n = fread(buf, 1, cap - 1U, f);
+    fclose(f);
+    buf[n] = '\0';
+}
+
+/* One new Axon device every s_feed_every_ms while BLE is on. */
+static void feed_periodic_(void)
+{
+    if(!s_ble_on || s_feed_next >= s_feed_limit) return;
+    const uint32_t now = fake_ms_();
+    if(s_feed_next > 0U && (uint32_t)(now - s_feed_last_ms) < s_feed_every_ms) return;
+    s_feed_last_ms = now;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x60, s_feed_next++, -60);
+}
+
+static void test_sd_log_(void)
+{
+    static char text[8192];
+    size_t headers = 0;
+    char rules[256];
+    sd_paths_();
+    snprintf(rules, sizeof(rules), "%s%s", SD_CARD_PATH, LK_SD_RULES_FILE);
+    (void)remove(rules);
+    (void)remove(s_log_path);
+
+    /* Rows are committed about a second after they are written, not once
+     * per row: 30 new devices over 3 s cost a few fsyncs, 1 s apart. */
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_MEDIUM, true);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    const uint32_t t0 = fake_ms_();
+    s_feed_next = 0;
+    s_feed_limit = 30;
+    s_feed_every_ms = 100;
+    s_on_wait = feed_periodic_;
+    run_for_(3500);
+    s_on_wait = NULL;
+    CHECK(s_feed_next == 30U);
+    CHECK(s_fsync_calls >= 2 && s_fsync_calls <= 4);
+    CHECK(s_fsync_calls > 0 && s_fsync_ms[0] - t0 >= LK_LOG_SYNC_MS && s_fsync_ms[0] - t0 <= LK_LOG_SYNC_MS + 400U);
+    for(int i = 1; i < s_fsync_calls && i < 32; ++i) CHECK(s_fsync_ms[i] - s_fsync_ms[i - 1] >= LK_LOG_SYNC_MS);
+    stop_();
+    CHECK(count_lines_(s_log_path, &headers) == 30U && headers == 1U);
+
+    /* One device, then quiet: exactly one commit, about a second later. */
+    reset_fakes_();
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_feed_next = 0;
+    s_feed_limit = 1;
+    s_on_wait = feed_periodic_;
+    run_for_(3000);
+    s_on_wait = NULL;
+    CHECK(s_fsync_calls == 1);
+    stop_();
+    CHECK(count_lines_(s_log_path, &headers) == 31U && headers == 1U);   /* appended, header once */
+
+    /* Names come from the air: a spreadsheet formula is defused and quotes
+     * are doubled. A device that changes type gets a second row. */
+    (void)remove(s_log_path);
+    reset_fakes_();
+    c.min_confidence = LK_CONF_WEAK;
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    const uint8_t formula[] = {3, 0xff, 0x4d, 0x03, 3, 0x03, 0x81, 0xfc, 7, 0x09, '=', 'c', 'm', 'd', '(', ')'};
+    ble_(formula, sizeof(formula), 0x61, 1, -60);
+    const uint8_t quoted[] = {3, 0xff, 0x4d, 0x03, 3, 0x03, 0x81, 0xfc, 9, 0x09, 's', 'a', 'y', ' ', '"', 'h', 'i', '"'};
+    ble_(quoted, sizeof(quoted), 0x61, 2, -60);
+    ble_(s_adv_pairing, sizeof(s_adv_pairing), 0x61, 3, -50);   /* a weak AirTag ... */
+    run_for_(200);
+    s_accept = true;
+    g_fake_us += 500000;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x61, 3, -50);   /* ... turns out to be an Axon */
+    run_for_(200);
+    stop_();
+    read_log_(text, sizeof(text));
+    const char *header = "uptime_ms,session_ms,radio,address,category,confidence,rssi,channel,name,evidence\n";
+    CHECK(strncmp(text, header, strlen(header)) == 0);
+    CHECK(strstr(text, ",\"'=cmd()\",\"") != NULL);
+    CHECK(strstr(text, ",\"=cmd()") == NULL);
+    CHECK(strstr(text, ",\"say \"\"hi\"\"\",\"") != NULL);
+    CHECK(strstr(text, ",C2:10:20:30:61:03,AIRTAG,weak,") != NULL);
+    CHECK(strstr(text, ",C2:10:20:30:61:03,AXON,strong,") != NULL);
+    CHECK(count_lines_(s_log_path, &headers) == 4U && headers == 1U);
+
+    /* A card that will not mount stops the log, not the scan. */
+    reset_fakes_();
+    s_sd_mount_rc = ESP_FAIL;
+    c = cfg_(LK_RADIOS_BLE, LK_CONF_MEDIUM, true);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x62, 1, -60);
+    run_for_(200);
+    lk_stats_t st;
+    lk_engine_stats(&st);
+    CHECK(st.log_failed && st.devices == 1U && !st.rules_file_found);
+    stop_();
+    CHECK(s_sd_unmounts == 0);
+
+    /* A failed commit (card pulled) ends the log for the rest of the
+     * session; the scan goes on. */
+    (void)remove(s_log_path);
+    reset_fakes_();
+    s_fsync_rc = -1;
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x63, 1, -60);
+    run_for_(1500);
+    lk_engine_stats(&st);
+    CHECK(st.log_failed && s_fsync_calls == 1);
+    s_accept = true;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x63, 2, -60);
+    run_for_(1500);
+    lk_engine_stats(&st);
+    CHECK(st.log_failed && st.devices == 2U && s_fsync_calls == 1 && s_lk->log == NULL);
+    stop_();
+    CHECK(count_lines_(s_log_path, &headers) == 1U && headers == 1U);
+
+    /* A write that fails (full or locked card) ends the log too. */
+    FILE *f = fopen(s_log_path, "w");
+    CHECK(f != NULL);
+    if(f != NULL) fclose(f);
+    reset_fakes_();
+    s_card_read_only = true;
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    s_accept = true;
+    ble_(ADV_AXON_STRONG, sizeof(ADV_AXON_STRONG), 0x64, 1, -60);
+    run_for_(200);
+    lk_engine_stats(&st);
+    CHECK(st.log_failed && st.devices == 1U && s_lk->log == NULL);
+    stop_();
+    (void)remove(s_log_path);
+}
+
+/* Watch-list edge cases: byte-order mark, lines too long for the buffer,
+ * no line ending at the end, and the 16 KB file limit. */
+static void test_rules_edge_(void)
+{
+    char rules[256];
+    char line[300];
+    sd_paths_();
+    snprintf(rules, sizeof(rules), "%s%s", SD_CARD_PATH, LK_SD_RULES_FILE);
+    FILE *f = fopen(rules, "wb");
+    CHECK(f != NULL);
+    if(f == NULL) return;
+    fputs("\xEF\xBB\xBF", f);   /* Excel's "CSV UTF-8" mark: not part of the first line */
+    snprintf(line, sizeof(line), "%-127s", "mac,AA:BB:CC:DD:EE:02,WATCH,Bom");
+    fprintf(f, "%s\r\n", line);
+    /* Too long: skipped whole, so its tail (a valid rule on its own) is not
+     * read as a line of its own, and the next line still loads. */
+    memset(line, 'y', 130);
+    snprintf(line + 130, sizeof(line) - 130U, "mac,AA:BB:CC:DD:EE:09,WATCH,Tail");
+    fprintf(f, "%s\n", line);
+    fputs("mac,AA:BB:CC:DD:EE:03,WATCH,After\n", f);
+    snprintf(line, sizeof(line), "%-129s", "mac,AA:BB:CC:DD:EE:04,WATCH,Long");   /* one past the buffer */
+    fprintf(f, "%s\r\n", line);
+    fputs("mac,AA:BB:CC:DD:EE:05,WATCH,Last", f);   /* no line ending */
+    fclose(f);
+    reset_fakes_();
+    lk_config_t c = cfg_(LK_RADIOS_BLE, LK_CONF_MEDIUM, false);
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    run_for_(100);
+    lk_stats_t st;
+    lk_engine_stats(&st);
+    CHECK(st.rules_file_found && st.rules_loaded == 3U && st.rules_bad_line == 2);
+    stop_();
+
+    /* Reading stops at 16 KB: a rule after that is not loaded. */
+    f = fopen(rules, "wb");
+    CHECK(f != NULL);
+    if(f == NULL) return;
+    fputs("mac,AA:BB:CC:DD:EE:06,WATCH,First\n", f);
+    memset(line, '#', 99);
+    line[99] = '\0';
+    for(int i = 0; i < 170; ++i) fprintf(f, "%s\n", line);   /* 17000 bytes of comments */
+    fputs("mac,AA:BB:CC:DD:EE:07,WATCH,Too late\n", f);
+    fclose(f);
+    reset_fakes_();
+    CHECK(lk_engine_start(&c) == ESP_OK);
+    run_for_(100);
+    lk_engine_stats(&st);
+    CHECK(st.rules_file_found && st.rules_loaded == 1U && st.rules_bad_line == 0);
+    stop_();
+    (void)remove(rules);
+}
+
 /* The watch list shipped in sd_card_resources/ loads cleanly, both as
  * shipped (examples commented out) and with every example switched on. */
 static void test_sample_targets_(void)
@@ -1030,12 +1619,21 @@ int main(void)
 
     test_windows_();
     test_radio_failure_();
+    test_long_uptime_();
+    test_wifi_failure_();
+    test_wifi_channels_();
+    test_type_hunt_channels_();
     test_grading_();
     test_category_hunt_();
     test_hunt_radio_choice_();
     test_device_hunt_wifi_();
     test_listing_and_eviction_();
+    test_eviction_order_();
+    test_remote_id_name_();
+    test_stop_timeout_();
     test_sd_();
+    test_sd_log_();
+    test_rules_edge_();
     test_sample_targets_();
     test_drain_();
     printf("LOOKOUT engine host test: %d checks, %d failures\n", s_checks, s_failures);

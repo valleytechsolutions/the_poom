@@ -1,20 +1,28 @@
 # LOOKOUT watch list (POOM: BEAST > THREAT DETECT)
-# Card path: /lookout/targets.csv - read once each time a scan starts.
+# Card path: /lookout/targets.csv - read each time a scan starts.
 #
 # One rule per line:   kind,value,category[,label]
 #   kind      oui | mac | name | ssid | company | uuid16
 #   value     oui:     3 bytes, e.g. 00:25:DF
 #             mac:     6 bytes, e.g. 00:25:DF:12:34:56
 #             name:    text found anywhere in a BLE name (not case sensitive)
-#             ssid:    text found anywhere in the SSID an access point announces
+#             ssid:    text found anywhere in the SSID an access point announces (not case sensitive)
 #             company: BLE manufacturer company ID in hex, e.g. 0x034D
 #             uuid16:  BLE 16-bit service UUID in hex, e.g. 0xFD5A
+#             company and uuid16 rules see the advertisement and the scan response.
 #   category  FLOCK ALPR RAVEN AXON RING CAMERA GLASSES DRONE AIRTAG SMARTTAG
 #             TILE GOOGLE FLIPPER HACKTOOL SKIMMER IBEACON WATCH
-#   label     optional, up to 23 characters, shown on the device screen
+#   label     optional, shown as the evidence on the device screen (the value when left out)
+#
+# name and ssid texts hold 1 to 23 characters and labels show up to 23; no commas.
+# Characters outside plain ASCII count as '?' in the rule and in what is received,
+# so a rule copied from a name with accents or emoji still matches it.
 #
 # A watch-list hit counts as a MEDIUM match. Built-in STRONG matches win.
-# Up to 64 rules; lines starting with # are comments; max 127 characters.
+# Up to 64 rules, 127 characters per line, and only the first 16 KB of the file.
+# A line starting with # or ; is a comment. A comment cannot follow a rule on the same line.
+# A bad line is skipped and the rest still load. The listening screen shows
+# SD n for the rules loaded and BAD Ln for the first line it skipped.
 # Remove the leading "# " from an example below to turn it on.
 #
 kind,value,category,label
